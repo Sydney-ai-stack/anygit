@@ -174,14 +174,14 @@ def test_init_wires_detected_adapters_and_is_idempotent(
     assert _config(git_repo, "merge.anygit-kicad_sch.driver") == (
         "anygit merge-driver --format kicad_sch -- %O %A %B %P"
     )
-    assert _config(git_repo, "merge.anygit-kicad_sch.recursive") == "anygit-kicad_sch"
+    assert _config(git_repo, "merge.anygit-kicad_sch.recursive") == "binary"
     assert _config(git_repo, "diff.anygit-ltspice.textconv") == "anygit textconv --"
     assert _config(git_repo, "diff.anygit-ltspice.cachetextconv") == "true"
     assert _config(git_repo, "merge.anygit-ltspice.name") == "Anygit ltspice merge"
     assert _config(git_repo, "merge.anygit-ltspice.driver") == (
         "anygit merge-driver --format ltspice -- %O %A %B %P"
     )
-    assert _config(git_repo, "merge.anygit-ltspice.recursive") == "anygit-ltspice"
+    assert _config(git_repo, "merge.anygit-ltspice.recursive") == "binary"
 
     first_attributes = (git_repo / ".gitattributes").read_bytes()
     first_config = _anygit_config(git_repo)

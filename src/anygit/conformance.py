@@ -74,17 +74,28 @@ def check_adapter(adapter: Adapter, fixtures: Path) -> list[str]:
     base = documents["base"]
     ours = documents["ours"]
     theirs = documents["theirs"]
+    located = {
+        label: _named_component(document, "R12")
+        for label, document in (("base", base), ("ours", ours), ("theirs", theirs))
+    }
+    if any(item is None for item in located.values()):
+        errors.append("fixtures must include component R12")
+        return errors
+    base_key, base_r12 = located["base"]
+    our_key, our_r12 = located["ours"]
+    their_key, their_r12 = located["theirs"]
     try:
         diff_text = format_changes(adapter.diff(base, ours))
     except (ValueError, NotImplementedError) as exc:
         errors.append(f"diff failed: {exc}")
         diff_text = ""
-    if "R12 value 10k -> 4.7k" not in diff_text:
+    diff_names = {base_key, our_key, "R12"}
+    if not any(
+        f"{name} {field} 10k -> 4.7k" in diff_text
+        for name in diff_names
+        for field in ("value", "Value")
+    ):
         errors.append("diff: expected 'R12 value 10k -> 4.7k'")
-
-    if "R12" not in base.components or "R12" not in ours.components or "R12" not in theirs.components:
-        errors.append("fixtures must include component R12")
-        return errors
 
     try:
         merged = adapter.merge(base, ours, theirs)
@@ -94,23 +105,24 @@ def check_adapter(adapter: Adapter, fixtures: Path) -> list[str]:
     if merged is not None:
         if merged.conflicts:
             errors.append("clean merge reported conflicts")
-        merged_r12 = merged.document.components.get("R12", {})
-        if merged_r12.get("value") != "4.7k":
+        merged_found = _named_component(merged.document, "R12")
+        merged_r12 = {} if merged_found is None else merged_found[1]
+        if _field(merged_r12, "value") != "4.7k":
             errors.append("clean merge did not keep value 4.7k")
-        base_r12 = base.components["R12"]
-        our_r12 = ours.components["R12"]
-        their_r12 = theirs.components["R12"]
         their_changes = [
             field
             for field, value in their_r12.items()
-            if value != base_r12.get(field) and our_r12.get(field) == base_r12.get(field)
+            if field.lower() not in _REFERENCE_FIELDS
+            and value != base_r12.get(field)
+            and our_r12.get(field) == base_r12.get(field)
         ]
-        if not their_changes:
+        if not any(field.lower() != "value" for field in their_changes):
             errors.append("theirs fixture did not change a field other than value")
         for field in their_changes:
             if merged_r12.get(field) != their_r12[field]:
                 errors.append(f"clean merge dropped theirs {field}")
-        errors.extend(_serializer_round_trip(adapter, merged, files["base"]))
+        if adapter.writes_merges:
+            errors.extend(_serializer_round_trip(adapter, merged, files["base"]))
 
     try:
         conflicted = adapter.merge(
@@ -119,11 +131,16 @@ def check_adapter(adapter: Adapter, fixtures: Path) -> list[str]:
     except (ValueError, NotImplementedError) as exc:
         errors.append(f"conflict merge failed: {exc}")
         return errors
+    conflict_keys = {base_key, our_key, their_key, "R12"}
+    for stem in ("conflict_ours", "conflict_theirs"):
+        found = _named_component(documents[stem], "R12")
+        if found is not None:
+            conflict_keys.add(found[0])
     matched = [
         item
         for item in conflicted.conflicts
-        if item.key == "R12"
-        and item.field == "value"
+        if item.key in conflict_keys
+        and item.field.lower() == "value"
         and item.base == "10k"
         and item.ours == "4.7k"
         and item.theirs == "1k"
@@ -132,8 +149,36 @@ def check_adapter(adapter: Adapter, fixtures: Path) -> list[str]:
         errors.append(
             "conflict detection missing R12 value base='10k' ours='4.7k' theirs='1k'"
         )
-    errors.extend(_serializer_round_trip(adapter, conflicted, files["base"]))
+    if adapter.writes_merges:
+        errors.extend(_serializer_round_trip(adapter, conflicted, files["base"]))
     return errors
+
+
+_REFERENCE_FIELDS = frozenset({"reference", "ref", "instname"})
+
+
+def _named_component(
+    document, name: str
+) -> tuple[str, dict[str, str]] | None:
+    """Find ``name`` by component key or by a reference field.
+
+    KiCad keeps the reference designator in a property and uses a uuid as
+    the component key. Line-oriented adapters use the designator as the key.
+    """
+    if name in document.components:
+        return name, document.components[name]
+    for key, fields in document.components.items():
+        for field, value in fields.items():
+            if field.lower() in _REFERENCE_FIELDS and value == name:
+                return key, fields
+    return None
+
+
+def _field(fields: dict[str, str], name: str) -> str | None:
+    for field, value in fields.items():
+        if field.lower() == name.lower():
+            return value
+    return None
 
 
 def _serializer_round_trip(

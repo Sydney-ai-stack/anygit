@@ -125,12 +125,38 @@ def is_spice_sheet(path: Path) -> bool:
         raw = path.read_bytes()
     except OSError:
         return False
-    if raw.startswith(b"\xef\xbb\xbf"):
-        raw = raw[3:]
-    text = raw.decode("utf-8", errors="replace")
+    text = _decode_sheet(raw)
+    return text.startswith("Version 4") or "SYMATTR" in text
+
+
+def _decode_sheet(raw: bytes) -> str:
+    """Decode a sheet that may be UTF-8 or UTF-16, with or without a BOM."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            text = raw.decode("utf-16")
+        except UnicodeError:
+            text = raw.decode("utf-8", errors="replace")
+    elif _looks_utf16_le(raw):
+        try:
+            text = raw.decode("utf-16-le")
+        except UnicodeError:
+            text = raw.decode("utf-8", errors="replace")
+    elif raw.startswith(b"\xef\xbb\xbf"):
+        text = raw.decode("utf-8-sig", errors="replace")
+    else:
+        text = raw.decode("utf-8", errors="replace")
     if text.startswith("\ufeff"):
         text = text[1:]
-    return text.startswith("Version 4") or "SYMATTR" in text
+    return text
+
+
+def _looks_utf16_le(raw: bytes) -> bool:
+    sample = raw[:64]
+    sample = sample[: len(sample) - (len(sample) % 2)]
+    if len(sample) < 8:
+        return False
+    odds = sample[1::2]
+    return odds.count(0) >= (len(odds) * 3) // 4
 
 
 def update_gitattributes(root: Path, drivers: dict[str, str]) -> None:
@@ -176,8 +202,9 @@ def configure_adapter(root: Path, adapter: Adapter) -> None:
 
     The adapter id is interpolated into a command git later runs through a
     shell, so anything that is not a shell-safe identifier is refused.
-    ``--`` is placed before the filenames git appends. ``recursive`` keeps
-    criss-cross merges on this driver. textconv is read-only. Phase 1 does
+    ``--`` is placed before the filenames git appends. ``recursive`` is the
+    built-in binary driver so a criss-cross virtual ancestor does not run
+    this driver again and nest conflict markers. textconv is read-only. Phase 1 does
     not install a clean or smudge filter, so committed bytes stay exactly
     as the engineering tool wrote them.
     """
@@ -197,7 +224,7 @@ def configure_adapter(root: Path, adapter: Adapter) -> None:
             f"anygit merge-driver --format {ident} -- %O %A %B %P",
         ],
     )
-    git(root, ["config", "--local", f"merge.{driver}.recursive", driver])
+    git(root, ["config", "--local", f"merge.{driver}.recursive", "binary"])
 
 
 def is_git_repo(path: Path) -> bool:
