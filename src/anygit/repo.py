@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from anygit import registry
 from anygit.adapter import Adapter
-from anygit.registry import attribute_pattern, canonical_extension, path_matches
+from anygit.registry import (
+    attribute_pattern,
+    canonical_extension,
+    path_matches,
+    valid_adapter_id,
+)
 
 
 class GitError(RuntimeError):
@@ -46,12 +52,14 @@ def init_repository(path: Path) -> int:
             registry.pop_lookup_root(token)
         if not wired:
             return 0
-        lines = {
-            pattern: f"{pattern} diff=anygit-{item.adapter.id} merge=anygit-{item.adapter.id}"
-            for item in wired
-            for pattern in item.patterns
-        }
-        update_gitattributes(path, lines)
+        drivers: dict[str, str] = {}
+        for item in wired:
+            if not valid_adapter_id(item.adapter.id):
+                raise GitError(f"refusing unsafe adapter id {item.adapter.id!r}")
+            driver = f"anygit-{item.adapter.id}"
+            for pattern in item.patterns:
+                drivers[pattern] = driver
+        update_gitattributes(path, drivers)
         for item in wired:
             configure_adapter(path, item.adapter)
     except (GitError, OSError) as exc:
@@ -65,8 +73,10 @@ def init_repository(path: Path) -> int:
 def detect(root: Path) -> list[WiredAdapter]:
     """Adapters that have at least one qualifying file under ``root``.
 
-    ``.git`` is skipped. An ``.asc`` file counts only when it starts with
-    ``Version 4`` or contains ``SYMATTR``.
+    ``.git`` is skipped. Non-regular files are skipped. An ``.asc`` file
+    counts only when it starts with ``Version 4`` or contains ``SYMATTR``,
+    and then it is wired by its own path. A repo-wide ``*.asc`` pattern is
+    never written, so a PGP ``KEYS.asc`` stays untouched.
     """
     adapters = registry.discover()
     hits: dict[str, set[str]] = {adapter.id: set() for adapter in adapters}
@@ -76,11 +86,15 @@ def detect(root: Path) -> list[WiredAdapter]:
             for extension in adapter.extensions:
                 if not path_matches(file_path.name, extension):
                     continue
-                if canonical_extension(extension).lower() == ".asc" and not is_spice_sheet(
-                    file_path
-                ):
-                    continue
-                hits[adapter.id].add(attribute_pattern(extension))
+                if canonical_extension(extension).lower() == ".asc":
+                    if not is_spice_sheet(file_path):
+                        continue
+                    pattern = _escape_gitattribute_pattern(
+                        file_path.relative_to(root).as_posix()
+                    )
+                else:
+                    pattern = attribute_pattern(extension)
+                hits[adapter.id].add(pattern)
     wired: list[WiredAdapter] = []
     for adapter_id in sorted(hits):
         patterns = hits[adapter_id]
@@ -93,11 +107,16 @@ def detect(root: Path) -> list[WiredAdapter]:
 
 
 def iter_files(root: Path):
-    """Yield files under ``root``, pruning every ``.git`` directory."""
-    for dirpath, dirnames, filenames in os.walk(root):
+    """Yield regular files under ``root``, pruning every ``.git`` directory.
+
+    Symlinks, fifos, and other non-regular files are skipped and not followed.
+    """
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = [name for name in dirnames if name != ".git"]
         for name in filenames:
-            yield Path(dirpath) / name
+            path = Path(dirpath) / name
+            if _is_regular(path):
+                yield path
 
 
 def is_spice_sheet(path: Path) -> bool:
@@ -114,31 +133,38 @@ def is_spice_sheet(path: Path) -> bool:
     return text.startswith("Version 4") or "SYMATTR" in text
 
 
-def update_gitattributes(root: Path, lines: dict[str, str]) -> None:
-    """Insert or replace attribute lines keyed by pattern.
+def update_gitattributes(root: Path, drivers: dict[str, str]) -> None:
+    """Set ``diff`` and ``merge`` for each pattern.
 
-    ``lines`` maps a pattern such as ``*.kicad_sch`` to the full line.
-    Unrelated lines are preserved. An empty map does not create a file.
+    ``drivers`` maps a pattern such as ``*.kicad_sch`` to a driver name.
+    Only those two attributes are changed. ``filter=lfs``, ``eol``, and
+    every other attribute stay on the line. Unrelated lines are preserved.
+    A symlinked ``.gitattributes`` is refused and not followed. An empty
+    map does not create a file.
     """
-    if not lines:
+    if not drivers:
         return
     path = root / ".gitattributes"
+    if path.is_symlink():
+        raise GitError("refusing to follow a symlinked .gitattributes")
+    if path.exists() and not path.is_file():
+        raise GitError(".gitattributes is not a regular file")
     existing: list[str] = []
     if path.exists():
         existing = path.read_text(encoding="utf-8").splitlines()
-    written: set[str] = set()
+    seen: set[str] = set()
     output: list[str] = []
     for line in existing:
-        token = _pattern_token(line)
-        if token is not None and token in lines:
-            if token not in written:
-                output.append(lines[token])
-                written.add(token)
+        pattern = _pattern_token(line)
+        if pattern is not None and pattern in drivers:
+            output.append(_apply_driver(line, drivers[pattern]))
+            seen.add(pattern)
             continue
         output.append(line)
-    for pattern in sorted(lines):
-        if pattern not in written:
-            output.append(lines[pattern])
+    for pattern in sorted(drivers):
+        if pattern not in seen:
+            name = drivers[pattern]
+            output.append(f"{pattern} diff={name} merge={name}")
     text = "\n".join(output)
     if output:
         text += "\n"
@@ -148,25 +174,30 @@ def update_gitattributes(root: Path, lines: dict[str, str]) -> None:
 def configure_adapter(root: Path, adapter: Adapter) -> None:
     """Repo-local textconv and merge driver for ``adapter.id``.
 
-    textconv is read-only. Phase 1 does not install a clean or smudge filter,
-    so committed bytes stay exactly as the engineering tool wrote them.
+    The adapter id is interpolated into a command git later runs through a
+    shell, so anything that is not a shell-safe identifier is refused.
+    ``--`` is placed before the filenames git appends. ``recursive`` keeps
+    criss-cross merges on this driver. textconv is read-only. Phase 1 does
+    not install a clean or smudge filter, so committed bytes stay exactly
+    as the engineering tool wrote them.
     """
     ident = adapter.id
-    git(root, ["config", "--local", f"diff.anygit-{ident}.textconv", "anygit textconv"])
-    git(root, ["config", "--local", f"diff.anygit-{ident}.cachetextconv", "true"])
-    git(
-        root,
-        ["config", "--local", f"merge.anygit-{ident}.name", f"Anygit {ident} merge"],
-    )
+    if not valid_adapter_id(ident):
+        raise GitError(f"refusing unsafe adapter id {ident!r}")
+    driver = f"anygit-{ident}"
+    git(root, ["config", "--local", f"diff.{driver}.textconv", "anygit textconv --"])
+    git(root, ["config", "--local", f"diff.{driver}.cachetextconv", "true"])
+    git(root, ["config", "--local", f"merge.{driver}.name", f"Anygit {ident} merge"])
     git(
         root,
         [
             "config",
             "--local",
-            f"merge.anygit-{ident}.driver",
-            f"anygit merge-driver --format {ident} %O %A %B %P",
+            f"merge.{driver}.driver",
+            f"anygit merge-driver --format {ident} -- %O %A %B %P",
         ],
     )
+    git(root, ["config", "--local", f"merge.{driver}.recursive", driver])
 
 
 def is_git_repo(path: Path) -> bool:
@@ -202,11 +233,91 @@ def git(cwd: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
         raise GitError(message) from exc
 
 
+def _is_regular(path: Path) -> bool:
+    try:
+        mode = path.lstat().st_mode
+    except OSError:
+        return False
+    return stat.S_ISREG(mode)
+
+
+def _escape_gitattribute_pattern(pattern: str) -> str:
+    escaped: list[str] = []
+    for char in pattern:
+        if char in " \t#\\":
+            escaped.append("\\")
+        escaped.append(char)
+    return "".join(escaped)
+
+
 def _pattern_token(line: str) -> str | None:
     stripped = line.strip()
     if not stripped or stripped.startswith("#"):
         return None
-    return stripped.split()[0]
+    pattern, _attrs = _split_attribute_line(stripped)
+    if not pattern:
+        return None
+    return pattern
+
+
+def _split_attribute_line(line: str) -> tuple[str, list[str]]:
+    tokens: list[str] = []
+    current: list[str] = []
+    escaped = False
+    for char in line:
+        if escaped:
+            current.append(char)
+            escaped = False
+            continue
+        if char == "\\":
+            current.append(char)
+            escaped = True
+            continue
+        if char.isspace():
+            if current:
+                tokens.append("".join(current))
+                current = []
+            continue
+        current.append(char)
+    if escaped:
+        current.append("\\")
+    if current:
+        tokens.append("".join(current))
+    if not tokens:
+        return "", []
+    return tokens[0], tokens[1:]
+
+
+def _apply_driver(line: str, driver: str) -> str:
+    pattern, attrs = _split_attribute_line(line.strip())
+    attrs = _replace_attribute(attrs, "diff", driver)
+    attrs = _replace_attribute(attrs, "merge", driver)
+    return " ".join([pattern, *attrs])
+
+
+def _replace_attribute(attrs: list[str], name: str, driver: str) -> list[str]:
+    token = f"{name}={driver}"
+    result: list[str] = []
+    replaced = False
+    for attr in attrs:
+        if _attribute_name(attr) == name:
+            if not replaced:
+                result.append(token)
+                replaced = True
+            continue
+        result.append(attr)
+    if not replaced:
+        result.append(token)
+    return result
+
+
+def _attribute_name(token: str) -> str:
+    text = token
+    if text.startswith("!"):
+        text = text[1:]
+    elif text.startswith("-"):
+        text = text[1:]
+    return text.split("=", 1)[0]
 
 
 def _error(message: str) -> None:

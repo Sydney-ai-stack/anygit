@@ -15,19 +15,32 @@ value conflict. It exits non-zero when any check fails.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
-from anygit.adapter import Adapter
+from anygit.adapter import Adapter, MergeResult
 from anygit.diffing import format_changes
 
 _REQUIRED = ("base", "ours", "theirs", "conflict_ours", "conflict_theirs")
+_ADAPTER_NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
+
+
+def require_adapter_name(name: str) -> str:
+    """Reject path fragments before they are joined onto a fixture directory."""
+    if not isinstance(name, str) or _ADAPTER_NAME.fullmatch(name) is None:
+        raise ValueError("adapter name must be a lowercase identifier")
+    return name
 
 
 def fixtures_dir(name: str, start: Path | None = None) -> Path:
     """Return ``tests/fixtures/<name>`` by walking parents of ``start``."""
+    require_adapter_name(name)
     origin = (start or Path.cwd()).resolve()
     for candidate in (origin, *origin.parents):
-        path = candidate / "tests" / "fixtures" / name
+        root = (candidate / "tests" / "fixtures").resolve()
+        path = (root / name).resolve()
+        if path.parent != root:
+            raise ValueError("adapter name must be a lowercase identifier")
         if path.is_dir():
             return path
     raise FileNotFoundError(f"no tests/fixtures/{name} directory found from {origin}")
@@ -97,6 +110,7 @@ def check_adapter(adapter: Adapter, fixtures: Path) -> list[str]:
         for field in their_changes:
             if merged_r12.get(field) != their_r12[field]:
                 errors.append(f"clean merge dropped theirs {field}")
+        errors.extend(_serializer_round_trip(adapter, merged, files["base"]))
 
     try:
         conflicted = adapter.merge(
@@ -118,7 +132,22 @@ def check_adapter(adapter: Adapter, fixtures: Path) -> list[str]:
         errors.append(
             "conflict detection missing R12 value base='10k' ours='4.7k' theirs='1k'"
         )
+    errors.extend(_serializer_round_trip(adapter, conflicted, files["base"]))
     return errors
+
+
+def _serializer_round_trip(
+    adapter: Adapter, result: MergeResult, original: bytes
+) -> list[str]:
+    """Fail when render writes something other than the merged document."""
+    try:
+        rendered = adapter.render(result.document, original=original)
+        parsed = adapter.parse(rendered)
+    except (OSError, ValueError, UnicodeError, NotImplementedError) as exc:
+        return [f"serializer failed: {exc}"]
+    if parsed.components != result.document.components:
+        return ["serializer ignored the merged document"]
+    return []
 
 
 def _read_stem(directory: Path, stem: str) -> bytes:

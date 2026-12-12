@@ -23,3 +23,20 @@ def test_unlisted_fixture_is_reported(tmp_path: Path) -> None:
     (nested / "base.kicad_sch").write_text("(kicad_sch)\n", encoding="utf-8")
     (nested / "extra.kicad_sch").write_text("(kicad_sch)\n", encoding="utf-8")
     assert unlisted_fixtures(root) == ["kicad/extra.kicad_sch"]
+
+
+def test_provenance_match_is_exact_not_substring(tmp_path: Path) -> None:
+    root = tmp_path / "fixtures"
+    nested = root / "kicad"
+    nested.mkdir(parents=True)
+    (root / "PROVENANCE.md").write_text(
+        "| kicad/base.kicad_sch.bak | generated | x |\n"
+        "mentioned kicad/extra.kicad_sch in prose\n",
+        encoding="utf-8",
+    )
+    (nested / "base.kicad_sch").write_text("x\n", encoding="utf-8")
+    (nested / "extra.kicad_sch").write_text("x\n", encoding="utf-8")
+    assert unlisted_fixtures(root) == [
+        "kicad/base.kicad_sch",
+        "kicad/extra.kicad_sch",
+    ]

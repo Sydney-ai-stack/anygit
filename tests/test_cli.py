@@ -164,21 +164,24 @@ def test_init_wires_detected_adapters_and_is_idempotent(
     assert init_repository(git_repo) == 0
     attributes = (git_repo / ".gitattributes").read_text(encoding="utf-8")
     assert attributes == (
-        "*.asc diff=anygit-ltspice merge=anygit-ltspice\n"
         "*.kicad_sch diff=anygit-kicad_sch merge=anygit-kicad_sch\n"
+        "amp.asc diff=anygit-ltspice merge=anygit-ltspice\n"
     )
-    assert _config(git_repo, "diff.anygit-kicad_sch.textconv") == "anygit textconv"
+    assert "*.asc" not in attributes
+    assert _config(git_repo, "diff.anygit-kicad_sch.textconv") == "anygit textconv --"
     assert _config(git_repo, "diff.anygit-kicad_sch.cachetextconv") == "true"
     assert _config(git_repo, "merge.anygit-kicad_sch.name") == "Anygit kicad_sch merge"
     assert _config(git_repo, "merge.anygit-kicad_sch.driver") == (
-        "anygit merge-driver --format kicad_sch %O %A %B %P"
+        "anygit merge-driver --format kicad_sch -- %O %A %B %P"
     )
-    assert _config(git_repo, "diff.anygit-ltspice.textconv") == "anygit textconv"
+    assert _config(git_repo, "merge.anygit-kicad_sch.recursive") == "anygit-kicad_sch"
+    assert _config(git_repo, "diff.anygit-ltspice.textconv") == "anygit textconv --"
     assert _config(git_repo, "diff.anygit-ltspice.cachetextconv") == "true"
     assert _config(git_repo, "merge.anygit-ltspice.name") == "Anygit ltspice merge"
     assert _config(git_repo, "merge.anygit-ltspice.driver") == (
-        "anygit merge-driver --format ltspice %O %A %B %P"
+        "anygit merge-driver --format ltspice -- %O %A %B %P"
     )
+    assert _config(git_repo, "merge.anygit-ltspice.recursive") == "anygit-ltspice"
 
     first_attributes = (git_repo / ".gitattributes").read_bytes()
     first_config = _anygit_config(git_repo)
@@ -186,7 +189,8 @@ def test_init_wires_detected_adapters_and_is_idempotent(
     assert (git_repo / ".gitattributes").read_bytes() == first_attributes
     assert _anygit_config(git_repo) == first_config
     assert attributes.count("*.kicad_sch") == 1
-    assert attributes.count("*.asc") == 1
+    assert attributes.count("amp.asc") == 1
+    assert "*.asc" not in attributes
 
 
 def test_init_updates_existing_attribute_line(
@@ -195,13 +199,17 @@ def test_init_updates_existing_attribute_line(
     monkeypatch.setattr("anygit.registry.discover", lambda: [SheetAdapter()])
     (git_repo / "board.kicad_sch").write_text("R12 value=10k\n", encoding="utf-8")
     (git_repo / ".gitattributes").write_text(
-        "# keep\n*.bin binary\n*.kicad_sch diff=other\n*.kicad_sch diff=again\n",
+        "# keep\n"
+        "*.bin binary\n"
+        "*.kicad_sch filter=lfs diff=other eol=lf -text\n"
+        "*.kicad_sch diff=again\n",
         encoding="utf-8",
     )
     assert init_repository(git_repo) == 0
     assert (git_repo / ".gitattributes").read_text(encoding="utf-8") == (
         "# keep\n"
         "*.bin binary\n"
+        "*.kicad_sch filter=lfs diff=anygit-kicad_sch eol=lf -text merge=anygit-kicad_sch\n"
         "*.kicad_sch diff=anygit-kicad_sch merge=anygit-kicad_sch\n"
     )
 
@@ -223,7 +231,8 @@ def test_init_wires_asc_that_contains_symattr_without_version(
     (git_repo / "amp.asc").write_text("SYMBOL\nSYMATTR InstName R12\n", encoding="utf-8")
     assert init_repository(git_repo) == 0
     text = (git_repo / ".gitattributes").read_text(encoding="utf-8")
-    assert text == "*.asc diff=anygit-ltspice merge=anygit-ltspice\n"
+    assert text == "amp.asc diff=anygit-ltspice merge=anygit-ltspice\n"
+    assert "*.asc" not in text
 
 
 def test_init_wires_when_one_asc_qualifies(
@@ -233,7 +242,10 @@ def test_init_wires_when_one_asc_qualifies(
     (git_repo / "notes.asc").write_text("plain\n", encoding="utf-8")
     (git_repo / "amp.asc").write_text("Version 4\n", encoding="utf-8")
     assert init_repository(git_repo) == 0
-    assert (git_repo / ".gitattributes").read_text(encoding="utf-8").count("*.asc") == 1
+    text = (git_repo / ".gitattributes").read_text(encoding="utf-8")
+    assert "notes.asc" not in text
+    assert "*.asc" not in text
+    assert "amp.asc diff=anygit-ltspice merge=anygit-ltspice\n" in text
 
 
 def test_init_creates_a_repository(tmp_path: Path) -> None:
@@ -354,7 +366,7 @@ def test_merge_unknown_format_exits_2(tmp_path: Path) -> None:
     assert "unknown format" in err
 
 
-def test_textconv_parse_error_exits_2(
+def test_textconv_parse_error_does_not_abort(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class Broken(SheetAdapter):
@@ -364,10 +376,124 @@ def test_textconv_parse_error_exits_2(
     monkeypatch.setattr("anygit.registry.discover", lambda: [Broken()])
     path = tmp_path / "board.kicad_sch"
     path.write_text("nope\n", encoding="utf-8")
-    code, _out, err = invoke(["textconv", str(path)])
-    assert code == 2
+    code, out, err = invoke(["textconv", str(path)])
+    assert code == 0
     assert "not a schematic" in err
+    assert out == "nope\n"
     assert path.read_text(encoding="utf-8") == "nope\n"
+
+
+def test_textconv_without_adapter_does_not_abort(tmp_path: Path) -> None:
+    path = tmp_path / "note.txt"
+    path.write_text("hello\n", encoding="utf-8")
+    code, out, err = invoke(["textconv", str(path)])
+    assert code == 0
+    assert out == "hello\n"
+    assert "no adapter" in err
+
+
+def test_init_does_not_follow_gitattributes_symlink(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("anygit.registry.discover", lambda: [SheetAdapter()])
+    target = git_repo / "kept-attrs"
+    target.write_text("*.bin binary\n", encoding="utf-8")
+    (git_repo / ".gitattributes").symlink_to("kept-attrs")
+    (git_repo / "board.kicad_sch").write_text("R12 value=10k\n", encoding="utf-8")
+    assert init_repository(git_repo) == 2
+    assert target.read_text(encoding="utf-8") == "*.bin binary\n"
+    assert (git_repo / ".gitattributes").is_symlink()
+    assert _anygit_config(git_repo) == []
+
+
+def test_init_skips_non_regular_files(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("anygit.registry.discover", lambda: [SheetAdapter()])
+    os.mkfifo(git_repo / "pipe.kicad_sch")
+    (git_repo / "link.kicad_sch").symlink_to("missing.kicad_sch")
+    assert init_repository(git_repo) == 0
+    assert not (git_repo / ".gitattributes").exists()
+
+
+def test_init_wires_ltspice_per_path_and_leaves_pgp_keys(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("anygit.registry.discover", lambda: [SpiceAdapter()])
+    (git_repo / "KEYS.asc").write_text(
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n",
+        encoding="utf-8",
+    )
+    nested = git_repo / "sheets"
+    nested.mkdir()
+    (nested / "amp.asc").write_text("Version 4\nSHEET\n", encoding="utf-8")
+    (git_repo / "my sheet.asc").write_text("Version 4\n", encoding="utf-8")
+    assert init_repository(git_repo) == 0
+    text = (git_repo / ".gitattributes").read_text(encoding="utf-8")
+    assert "KEYS.asc" not in text
+    assert "*.asc" not in text
+    assert "sheets/amp.asc diff=anygit-ltspice merge=anygit-ltspice\n" in text
+    assert "my\\ sheet.asc diff=anygit-ltspice merge=anygit-ltspice\n" in text
+    again = text
+    assert init_repository(git_repo) == 0
+    assert (git_repo / ".gitattributes").read_text(encoding="utf-8") == again
+
+
+def test_configure_refuses_unsafe_adapter_id(git_repo: Path) -> None:
+    from anygit.repo import GitError, configure_adapter
+
+    class Evil(Adapter):
+        id = "evil;id"
+        extensions = (".evil",)
+
+        def parse(self, data: bytes) -> Document:
+            raise NotImplementedError
+
+        def render(self, document: Document, original: bytes | None = None) -> bytes:
+            raise NotImplementedError
+
+    with pytest.raises(GitError, match="unsafe"):
+        configure_adapter(git_repo, Evil())
+    listed = git(git_repo, "config", "--local", "--list").stdout
+    assert "evil;id" not in listed
+
+
+def test_git_diff_and_log_survive_textconv_failure(git_repo: Path) -> None:
+    env = os.environ.copy()
+    home_bin = Path.home() / ".local" / "bin"
+    if (home_bin / "anygit").is_file():
+        env["PATH"] = str(home_bin) + os.pathsep + env.get("PATH", "")
+    env["GIT_PAGER"] = "cat"
+    (git_repo / ".gitattributes").write_text("*.txt diff=anygit-txt\n", encoding="utf-8")
+    git(git_repo, "config", "--local", "diff.anygit-txt.textconv", "anygit textconv --")
+    git(git_repo, "config", "--local", "diff.anygit-txt.cachetextconv", "false")
+    note = git_repo / "note.txt"
+    note.write_text("hello\n", encoding="utf-8")
+    git(git_repo, "add", "note.txt", ".gitattributes")
+    git(git_repo, "commit", "-m", "add note")
+    note.write_text("hello world\n", encoding="utf-8")
+    diff = subprocess.run(
+        ["git", "diff", "--no-color"],
+        cwd=git_repo,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert diff.returncode == 0, diff.stderr
+    assert "hello world" in diff.stdout
+    git(git_repo, "add", "note.txt")
+    git(git_repo, "commit", "-m", "edit note")
+    log = subprocess.run(
+        ["git", "log", "-p", "-1", "--no-color"],
+        cwd=git_repo,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert log.returncode == 0, log.stderr
+    assert "hello world" in log.stdout
 
 
 def test_real_discover_does_not_include_template() -> None:

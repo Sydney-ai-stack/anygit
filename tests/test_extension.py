@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from anygit.adapter import Adapter, Document, ParseSerializeAdapter
+from anygit.external import ExternalAdapter
 from anygit.cli import main
 from anygit.conformance import check_adapter
 from anygit.declarative import load_spec, load_yaml_subset
@@ -222,12 +223,12 @@ def test_external_executable_protocol(tmp_path: Path, monkeypatch: pytest.Monkey
                 "    return text.encode()",
                 "if op == 'parse':",
                 "    text = base64.b64decode(request['data_b64']).decode()",
-                "    payload = {'ok': True, 'document': {'format_id': 'widget', 'components': components_of(text)}}",
+                "    payload = {'version': 1, 'ok': True, 'document': {'format_id': 'widget', 'components': components_of(text)}}",
                 "elif op == 'render':",
                 "    data = render(request['document'])",
-                "    payload = {'ok': True, 'data_b64': base64.b64encode(data).decode()}",
+                "    payload = {'version': 1, 'ok': True, 'data_b64': base64.b64encode(data).decode()}",
                 "else:",
-                "    payload = {'ok': False, 'error': 'unsupported'}",
+                "    payload = {'version': 1, 'ok': False, 'error': 'unsupported'}",
                 "sys.stdout.write(json.dumps(payload))",
             ]
         ),
@@ -336,3 +337,254 @@ def test_test_adapter_reports_conflict_failure(tmp_path: Path) -> None:
         (fixtures / f"{stem}.broken").write_text("R12 value=same\n", encoding="utf-8")
     failures = check_adapter(Broken(), fixtures)
     assert any("10k -> 4.7k" in failure for failure in failures)
+
+
+def test_conformance_rejects_serializer_that_ignores_merges(tmp_path: Path) -> None:
+    class IgnoreMerge(ParseSerializeAdapter):
+        id = "ignore"
+        extensions = (".ignore",)
+
+        def parse(self, data: bytes) -> Document:
+            components: dict[str, dict[str, str]] = {}
+            for line in data.decode("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                parts = line.split()
+                fields = {}
+                for part in parts[1:]:
+                    name, value = part.split("=", 1)
+                    fields[name] = value
+                components[parts[0]] = fields
+            return Document(format_id=self.id, components=components)
+
+        def serialize(self, document: Document, original: bytes | None = None) -> bytes:
+            del document
+            if original is not None:
+                return original
+            return b"R12 footprint=0805 value=10k\n"
+
+    fixtures = tmp_path / "fixtures"
+    fixtures.mkdir()
+    texts = {
+        "base": "R12 footprint=0805 value=10k\n",
+        "ours": "R12 footprint=0805 value=4.7k\n",
+        "theirs": "R12 footprint=1206 value=10k\n",
+        "conflict_ours": "R12 footprint=0805 value=4.7k\n",
+        "conflict_theirs": "R12 footprint=0805 value=1k\n",
+    }
+    for stem, text in texts.items():
+        (fixtures / f"{stem}.ignore").write_text(text, encoding="utf-8")
+    failures = check_adapter(IgnoreMerge(), fixtures)
+    assert any("serializer ignored the merged document" in item for item in failures)
+
+
+def test_test_adapter_rejects_path_traversal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    secret = tmp_path.parent / "secret-fixture"
+    secret.mkdir(exist_ok=True)
+    (secret / "base.secret").write_text("keep\n", encoding="utf-8")
+    for name in ("../secret-fixture", "foo/bar", "..", "/tmp/widget"):
+        code, _out, err = invoke(["test-adapter", name])
+        assert code == 2
+        assert "identifier" in err
+    assert (secret / "base.secret").read_text(encoding="utf-8") == "keep\n"
+
+
+def test_new_adapter_does_not_overwrite_existing_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapters = tmp_path / "src" / "anygit" / "adapters"
+    adapters.mkdir(parents=True)
+    (adapters / "__init__.py").write_text("", encoding="utf-8")
+    fixture = tmp_path / "tests" / "fixtures" / "widget" / "ours.widget"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text("keep me\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    code, _out, err = invoke(["new-adapter", "widget"])
+    assert code == 2
+    assert "already exists" in err
+    assert fixture.read_text(encoding="utf-8") == "keep me\n"
+    assert not (adapters / "widget.py").exists()
+
+
+def test_plugin_failure_is_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Widget(Adapter):
+        id = "widget"
+        extensions = (".widget",)
+
+        def parse(self, data: bytes) -> Document:
+            raise NotImplementedError
+
+        def render(self, document: Document, original: bytes | None = None) -> bytes:
+            raise NotImplementedError
+
+    class Good:
+        name = "widget"
+
+        @staticmethod
+        def load() -> Widget:
+            return Widget()
+
+    class Bad:
+        name = "bad"
+
+        @staticmethod
+        def load() -> Widget:
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda group=None: [Bad(), Good()],
+    )
+    reset()
+    assert any(adapter.id == "widget" for adapter in discover())
+
+
+def test_plugins_load_when_discovered(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    class Widget(Adapter):
+        id = "widget"
+        extensions = (".widget",)
+
+        def parse(self, data: bytes) -> Document:
+            raise NotImplementedError
+
+        def render(self, document: Document, original: bytes | None = None) -> bytes:
+            raise NotImplementedError
+
+    class Entry:
+        name = "widget"
+
+        @staticmethod
+        def load() -> Widget:
+            calls.append("load")
+            return Widget()
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda group=None: [Entry()],
+    )
+    reset()
+    assert calls == []
+    assert any(adapter.id == "widget" for adapter in discover())
+    assert calls == ["load"]
+
+
+def test_unsafe_plugin_id_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Evil(Adapter):
+        id = "widget;touch"
+        extensions = (".evil",)
+
+        def parse(self, data: bytes) -> Document:
+            raise NotImplementedError
+
+        def render(self, document: Document, original: bytes | None = None) -> bytes:
+            raise NotImplementedError
+
+    class Entry:
+        name = "evil"
+
+        @staticmethod
+        def load() -> Evil:
+            return Evil()
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda group=None: [Entry()],
+    )
+    reset()
+    assert all(";" not in adapter.id for adapter in discover())
+
+
+def test_unsafe_external_id_is_not_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "--local", "anygit.adapter.evil-id.command", sys.executable)
+    _git(repo, "config", "--local", "anygit.adapter.evil-id.extensions", ".evil")
+    monkeypatch.chdir(repo)
+    reset()
+    assert all(adapter.id != "evil-id" for adapter in discover())
+
+
+def test_bad_spec_does_not_block_other_specs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import anygit.adapters as package
+
+    (tmp_path / "parts.toml").write_text(_PARTS.read_text(encoding="utf-8"), encoding="utf-8")
+    (tmp_path / "bad.toml").write_text('id = "not an id"\n', encoding="utf-8")
+    monkeypatch.setattr(package, "__path__", [str(tmp_path)])
+    reset()
+    assert any(adapter.id == "parts" for adapter in discover())
+
+
+def _script(tmp_path: Path, body: str) -> ExternalAdapter:
+    path = tmp_path / "adapter.py"
+    path.write_text(body, encoding="utf-8")
+    return ExternalAdapter("widget", (".widget",), f"{sys.executable} {path}")
+
+
+def test_external_rejects_nonzero_exit(tmp_path: Path) -> None:
+    adapter = _script(
+        tmp_path,
+        "import json, sys\n"
+        "sys.stdout.write(json.dumps({'version': 1, 'ok': True, 'document': {'components': {}}}))\n"
+        "raise SystemExit(3)\n",
+    )
+    with pytest.raises(ValueError, match="exited 3"):
+        adapter.parse(b"hi")
+
+
+def test_external_rejects_bad_version_and_missing_fields(tmp_path: Path) -> None:
+    missing_version = _script(
+        tmp_path,
+        "import json, sys\n"
+        "sys.stdout.write(json.dumps({'ok': True, 'document': {'components': {}}}))\n",
+    )
+    with pytest.raises(ValueError, match="version"):
+        missing_version.parse(b"hi")
+
+    missing_document = _script(
+        tmp_path,
+        "import json, sys\n"
+        "sys.stdout.write(json.dumps({'version': 1, 'ok': True}))\n",
+    )
+    with pytest.raises(ValueError, match="document"):
+        missing_document.parse(b"hi")
+
+    numeric = _script(
+        tmp_path,
+        "import json, sys\n"
+        "sys.stdout.write(json.dumps({'version': 1, 'ok': True, "
+        "'document': {'components': {'R12': {'value': 10}}}}))\n",
+    )
+    with pytest.raises(ValueError, match="string"):
+        numeric.parse(b"hi")
+
+    bad_b64 = _script(
+        tmp_path,
+        "import json, sys\n"
+        "sys.stdout.write(json.dumps({'version': 1, 'ok': True, 'data_b64': '!!!!'}))\n",
+    )
+    with pytest.raises(ValueError, match="base64"):
+        bad_b64.render(Document(format_id="widget", components={}))
+
+
+def test_external_enforces_output_limit_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import anygit.external as external
+
+    huge = _script(tmp_path, "import sys\nsys.stdout.buffer.write(b'x' * 200)\n")
+    monkeypatch.setattr(external, "MAX_OUTPUT_BYTES", 64)
+    with pytest.raises(ValueError, match="size limit"):
+        huge.parse(b"hi")
+
+    slow = _script(tmp_path, "import time\ntime.sleep(5)\n")
+    monkeypatch.setattr(external, "COMMAND_TIMEOUT_SECONDS", 0.2)
+    with pytest.raises(ValueError, match="timed out"):
+        slow.parse(b"hi")

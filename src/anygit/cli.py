@@ -109,18 +109,30 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_textconv(args: argparse.Namespace) -> int:
     path = Path(args.file)
-    adapter = for_path(path)
-    if adapter is None:
-        _error(f"no adapter for {path.name}")
-        return 2
     try:
+        adapter = for_path(path)
+        if adapter is None:
+            raise ValueError(f"no adapter for {path.name}")
         document = adapter.parse(path.read_bytes())
-        text = format_document(document)
     except (OSError, ValueError, UnicodeError) as exc:
+        # Git aborts diff and log when textconv exits non-zero. Keep going
+        # and fall back to the file bytes.
         _error(str(exc))
-        return 2
-    sys.stdout.write(text)
+        _write_textconv_fallback(path)
+        return 0
+    sys.stdout.write(format_document(document))
     return 0
+
+
+def _write_textconv_fallback(path: Path) -> None:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return
+    text = data.decode("utf-8", errors="replace")
+    sys.stdout.write(text)
+    if text and not text.endswith("\n"):
+        sys.stdout.write("\n")
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
@@ -187,9 +199,10 @@ def _cmd_new_adapter(args: argparse.Namespace) -> int:
 
 
 def _cmd_test_adapter(args: argparse.Namespace) -> int:
-    from anygit.conformance import check_adapter, fixtures_dir
+    from anygit.conformance import check_adapter, fixtures_dir, require_adapter_name
 
     try:
+        require_adapter_name(args.name)
         adapter = _resolve_adapter(args.name)
         fixtures = fixtures_dir(args.name)
         failures = check_adapter(adapter, fixtures)
@@ -207,14 +220,19 @@ def _cmd_test_adapter(args: argparse.Namespace) -> int:
 def _resolve_adapter(name: str):
     import importlib.util
 
+    from anygit.conformance import require_adapter_name
     from anygit.registry import reset
 
+    require_adapter_name(name)
     reset()
     adapter = by_id(name)
     if adapter is not None:
         return adapter
     for candidate in (Path.cwd(), *Path.cwd().parents):
-        module_path = candidate / "src" / "anygit" / "adapters" / f"{name}.py"
+        adapters_dir = candidate / "src" / "anygit" / "adapters"
+        module_path = adapters_dir / f"{name}.py"
+        if module_path.resolve().parent != adapters_dir.resolve():
+            raise ValueError("adapter name must be a lowercase identifier")
         if not module_path.is_file():
             continue
         spec = importlib.util.spec_from_file_location(
