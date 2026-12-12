@@ -32,13 +32,18 @@ git merge
 
 `anygit init` scans the working tree (it skips `.git`) for known files, writes `.gitattributes`, and sets repository-local Git config with `git config --local`. If the directory is not a Git repository yet, `init` runs `git init` first. Running `init` again updates the same attributes and config.
 
-A KiCad or LTspice value edit then shows up as a semantic line:
+`git diff` prints a unified diff of the textconv lines. A value change looks like:
 
-```text
-R12 value 10k -> 4.7k
+```diff
+-R12 value=10k
++R12 value=4.7k
 ```
 
-LTspice wiring applies when an `.asc` file starts with `Version 4` or contains `SYMATTR`.
+`anygit diff` prints `R12 value 10k -> 4.7k`. `git diff` does not print that line.
+
+`git merge` in this clone runs the merge driver after `anygit init`. GitHub's merge button never does. A merge on GitHub's servers does not run custom merge drivers. Merge locally, then push.
+
+`anygit init` adds the `*.asc` attribute when it finds an `.asc` file that starts with `Version 4` or contains `SYMATTR`. That attribute is the glob `*.asc`.
 
 ## What stays in your hands
 
@@ -108,13 +113,18 @@ git merge
 
 `anygit init` 扫描工作区（跳过 `.git`）中的已知文件，写入 `.gitattributes`，并用 `git config --local` 只设置当前仓库的 Git 配置。目录还不是 Git 仓库时，`init` 会先执行 `git init`。再次运行会更新同一处属性和配置。
 
-KiCad 或 LTspice 里的阻值修改会显示成语义行：
+`git diff` 打印的是 textconv 文本的统一差异。阻值变化看起来是这样：
 
-```text
-R12 value 10k -> 4.7k
+```diff
+-R12 value=10k
++R12 value=4.7k
 ```
 
-`.asc` 文件以 `Version 4` 开头或包含 `SYMATTR` 时，才会接上 LTspice 驱动。
+`anygit diff` 会打印 `R12 value 10k -> 4.7k`。`git diff` 不打印这一行。
+
+在已经运行过 `anygit init` 的克隆里，`git merge` 会调用合并驱动。GitHub 的合并按钮不会。GitHub 服务器上的合并不运行自定义合并驱动。请在本地合并，再推送。
+
+`anygit init` 在发现以 `Version 4` 开头或包含 `SYMATTR` 的 `.asc` 文件时，写入 `*.asc` 这条通配属性。
 
 ### 仍由你掌握的部分
 

@@ -99,7 +99,7 @@ Git appends the path to the textconv command, so the configured command is `anyg
 
 `src/anygit/adapters/_template.py` is the copy source for a new adapter. The leading underscore keeps it out of discovery, so the template does not register itself.
 
-New in-tree adapters leave `src/anygit/adapters/__init__.py` unchanged. Package scan stays. The registry also loads the entry-point group `anygit.adapters`, declarative specs, and external commands configured by path. Those sources are specified under [Adapter tiers](#adapter-tiers). A duplicate adapter id is reported. A later source does not silently replace an id already registered.
+New in-tree adapters leave `src/anygit/adapters/__init__.py` unchanged. Package scan stays. The registry also loads declarative specs, the entry-point group `anygit.adapters`, and external commands configured by path. Those sources are specified under [Adapter tiers](#adapter-tiers) and [External JSON protocol](#external-json-protocol). The first adapter with a given id wins. A later source with the same id is skipped.
 
 ### What `anygit init` writes
 
@@ -110,7 +110,7 @@ For each detected adapter and each of its patterns, and only when a matching fil
 *.asc diff=anygit-ltspice merge=anygit-ltspice
 ```
 
-An `.asc` file is treated as LTspice when it starts with `Version 4` or contains `SYMATTR`. Other `.asc` files are left unwired.
+`init` adds the `*.asc` pattern when at least one `.asc` file qualifies. A file qualifies when, after a leading UTF-8 BOM is skipped, the text starts with `Version 4` or contains `SYMATTR`. A file that does not qualify, such as a PGP `KEYS.asc`, does not by itself add that pattern. The line that is written is the glob `*.asc`, not a per-path exception.
 
 Local config for KiCad, with the same shape for `ltspice`:
 
@@ -165,6 +165,18 @@ R12 value: base='10k' ours='4.7k' theirs='1k'
 ```
 
 The process exits 1 when there is at least one conflict.
+
+### Merge limits
+
+The merge driver runs when local Git asks for a content merge and this repository has the driver configured. `anygit init` writes that command with `git config --local` only.
+
+GitHub's server-side merge button never runs custom merge drivers. The button merges on GitHub's servers, and those servers do not execute `anygit merge-driver`. A pull request merged in the browser is a textual merge of the committed bytes. The semantic merge runs when you `git merge` locally in a clone where `anygit init` has been run, and then push the result.
+
+Git calls the driver for a path when both sides changed that file relative to the merge base. A file touched on only one side is taken as that side, and the driver is not started.
+
+`.gitattributes` can name `merge=anygit-<id>` before the driver command exists. A fresh clone has the attribute file and does not have the local config until `anygit init`. Until then Git uses its built-in line merge for that path.
+
+On a conflict the driver exits 1, Git marks the path conflicted, and the working-tree file keeps `ours` for the conflicted fields. Phase 1 installs no clean or smudge filter. The blob that is committed is the file that gets staged after the merge.
 
 ### Phase 1 format behavior
 
@@ -307,75 +319,73 @@ The process exits non-zero if any check fails.
 
 ## External JSON protocol
 
-An external adapter is a separate executable. The registry discovers it by a command path in repository-local Git config, never `--global`:
+An external adapter is an executable configured with repository-local Git config only (never `--global`):
 
 ```text
-git config --local anygit.external.<id>.command "/path/to/executable"
-git config --local anygit.external.<id>.extensions ".foo"
+git config --local anygit.adapter.<id>.command "<executable> [args]"
+git config --local anygit.adapter.<id>.extensions ".widget .other"
 ```
 
-`<id>` is the adapter id. `extensions` is the list `init` uses when a matching file is present. The executable is not a vendor SDK and is not vendored into this repository.
+`extensions` may use spaces or commas. The command string is split into arguments and the executable is spawned directly. It is not invoked through a shell. The executable is not a vendor SDK and is not copied into this repository.
 
-Core implements the protocol. This section is the message contract.
+Anygit writes one UTF-8 JSON object to the executable's stdin and reads one UTF-8 JSON object from stdout. It waits up to 30 seconds. Empty stdout is a failure. Requests use `"version": 1`.
 
-Each invocation reads one JSON object from stdin and writes one JSON object to stdout. Encoding is UTF-8. Stdout is the object plus a trailing newline and nothing else. Diagnostics go to stderr. File bytes are standard base64 (no line breaks inside the string). Missing text values are JSON `null`.
+`parse` and `render` are required. `diff` and `merge` are optional. When the executable does not implement an optional operation, it responds with `{"ok": false, "error": "unsupported"}` and Anygit uses the built-in field-level diff and merge on the parsed documents. Any other failure is `{"version": 1, "ok": false, "error": "<message>"}`. Success objects set `"ok": true`.
 
-Every message includes `"version": 1`.
+Null field values are JSON `null`. `before`, `after`, `base`, `ours`, and `theirs` use the same document object as `parse`. `original_b64` is omitted when there is no surrounding file.
 
-Required operations are `parse` and `render`. Optional operations are `diff` and `merge`. If an optional operation is not implemented, stdout is `{"version": 1, "unsupported": "<op>"}` and the process exits 0. Core then uses the tier-b engines on the `Document`. A real failure writes `{"version": 1, "error": "<message>"}` and exits non-zero.
-
-`parse` request and response:
+`parse`:
 
 ```json
-{"version": 1, "op": "parse", "data": "<base64>"}
+{"version": 1, "op": "parse", "data_b64": "<base64 file bytes>"}
 ```
 
 ```json
-{"version": 1, "document": {"format_id": "example", "components": {"R12": {"value": "10k"}}}}
+{"version": 1, "ok": true, "document": {"format_id": "<id>", "components": {"R12": {"value": "10k"}}}}
 ```
 
-`render` request and response. `original` is base64, or `null` when there is no surrounding file:
+`render`:
 
 ```json
-{"version": 1, "op": "render", "document": {"format_id": "example", "components": {"R12": {"value": "10k"}}}, "original": null}
-```
-
-```json
-{"version": 1, "data": "<base64>"}
-```
-
-`diff` request and response. `before` and `after` are documents. Each change uses `null` when that side has no value:
-
-```json
-{"version": 1, "op": "diff", "before": {"format_id": "example", "components": {"R12": {"value": "10k"}}}, "after": {"format_id": "example", "components": {"R12": {"value": "4.7k"}}}}
+{"version": 1, "op": "render", "document": {"format_id": "<id>", "components": {}}, "original_b64": "<base64 or omitted>"}
 ```
 
 ```json
-{"version": 1, "changes": [{"key": "R12", "field": "value", "before": "10k", "after": "4.7k"}]}
+{"version": 1, "ok": true, "data_b64": "<base64 file bytes>"}
 ```
 
-`merge` request and response:
+`diff` (optional):
 
 ```json
-{"version": 1, "op": "merge", "base": {"format_id": "example", "components": {"R12": {"value": "10k"}}}, "ours": {"format_id": "example", "components": {"R12": {"value": "4.7k"}}}, "theirs": {"format_id": "example", "components": {"R12": {"value": "1k"}}}}
+{"version": 1, "op": "diff", "before": {"format_id": "<id>", "components": {}}, "after": {"format_id": "<id>", "components": {}}}
 ```
 
 ```json
-{"version": 1, "document": {"format_id": "example", "components": {}}, "conflicts": [{"key": "R12", "field": "value", "base": "10k", "ours": "4.7k", "theirs": "1k"}]}
+{"version": 1, "ok": true, "changes": [{"key": "R12", "field": "value", "before": "10k", "after": "4.7k"}]}
 ```
 
-Document keys match `Document`, `FieldChange`, and `Conflict` in `anygit.adapter`.
+`merge` (optional):
+
+```json
+{"version": 1, "op": "merge", "base": {}, "ours": {}, "theirs": {}}
+```
+
+```json
+{"version": 1, "ok": true, "document": {"format_id": "<id>", "components": {}}, "conflicts": [{"key": "R12", "field": "value", "base": "10k", "ours": "4.7k", "theirs": "1k"}]}
+```
+
+Python packages can register without an executable. The entry-point group `anygit.adapters` loads an Adapter instance, an Adapter subclass, or a zero-argument factory. Package scan of `anygit.adapters` still runs.
 
 ## Entry points
 
-A third-party package registers an adapter without editing core by publishing the entry-point group `anygit.adapters`:
+A third-party package registers an adapter without editing core by publishing the entry-point group `anygit.adapters`. The loaded object is an Adapter instance, an Adapter subclass (constructed with no arguments), or a zero-argument factory that returns an Adapter. Package scan still runs. The first id wins, so a packaged adapter is not replaced by an entry point.
 
 ```toml
 [project.entry-points."anygit.adapters"]
 example = "example_adapter:ADAPTER"
 ```
 
-`pip install anygit-<name>` is the expected distribution name. The loaded object is a tier-c `Adapter` or a tier-b object with `parse` and `serialize`. Package-scan discovery of in-tree `anygit.adapters` modules stays in place beside entry points.
+`pip install anygit-<name>` is the expected distribution name.
 
 ## How to add an adapter
 
@@ -447,7 +457,7 @@ A later helper that proposes a declarative TOML spec, or a tier-b `parse` / `ser
 These rules bind the project. [LEGAL.md](../LEGAL.md) states them again for readers and states that they are not legal advice. Maintainers should seek counsel before commercialization.
 
 1. Anygit never modifies, patches, decompiles, or circumvents commercial software or its license checks. It only reads and writes the user's own files.
-2. Format priority is published specs and open standards (IFC, STEP, DXF, PLCopen XML, KiCad and LTspice text) and vendors' official public APIs or exports. Core does not reverse engineer undocumented proprietary binaries. Closed formats go through official APIs using the user's own installed software.
+2. Format priority is published specifications and open standards (IFC, STEP, DXF, PLCopen XML), the KiCad schematic text format, and vendors' official public APIs or exports. LTspice `.asc` is plain text read from the user's files. It is not treated as a published open standard. Core does not reverse engineer undocumented proprietary binaries. Closed formats go through official APIs using the user's own installed software.
 3. The project never vendors or redistributes vendor SDKs, DLLs, headers, or proprietary libraries.
 4. Fixtures are files we generate, or files whose license explicitly allows redistribution. Every fixture's provenance (source and license) is recorded in `tests/fixtures/PROVENANCE.md`. Every file under `tests/fixtures/` except `PROVENANCE.md` is named in that file. Adapter authors add their rows when they add fixtures.
 5. Trademarks are used only descriptively, as in "supports KiCad files". The project ships no vendor logos. The non-affiliation and trademark disclaimer is in [LEGAL.md](../LEGAL.md) and [README.md](../README.md).

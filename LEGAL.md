@@ -12,7 +12,7 @@ Anygit never modifies, patches, decompiles, or circumvents commercial software o
 
 ## 2. Format priority
 
-Preferred sources, in order, are published specifications and open standards, then a vendor's official public API or export. Examples of open standards and open text named by this project are IFC, STEP, DXF, PLCopen XML, and KiCad and LTspice text.
+Preferred sources, in order, are published specifications and open standards, then a vendor's official public API or export. Published specifications and open standards named here include IFC, STEP, DXF, and PLCopen XML. KiCad schematic files are open text documented by the KiCad project. LTspice `.asc` files are plain text this project reads from the user's own files. That sheet format is not a published open standard, and this project does not describe it as one.
 
 Core does not reverse engineer undocumented proprietary binaries. A closed format is in scope only through an official API that uses the user's own installed software, or through an export that software already writes.
 
