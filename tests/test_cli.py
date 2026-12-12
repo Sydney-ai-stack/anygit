@@ -13,10 +13,59 @@ from pathlib import Path
 import pytest
 
 import anygit.adapters as adapters_package
+from anygit.adapter import Adapter, Document
 from anygit.cli import main
+from anygit.diffing import format_document
 from anygit.registry import discover
 from anygit.repo import init_repository
-from tests.conftest import SheetAdapter, SpiceAdapter, git
+
+
+def git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _parse_sheet(data: bytes, format_id: str) -> Document:
+    components: dict[str, dict[str, str]] = {}
+    for line in data.decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split()
+        fields = {}
+        for part in parts[1:]:
+            name, value = part.split("=", 1)
+            fields[name] = value
+        components[parts[0]] = fields
+    return Document(format_id=format_id, components=components)
+
+
+class SheetAdapter(Adapter):
+    """In-memory adapter whose files are the normalized text form."""
+
+    id = "kicad_sch"
+    extensions = (".kicad_sch",)
+
+    def parse(self, data: bytes) -> Document:
+        return _parse_sheet(data, self.id)
+
+    def render(self, document: Document, original: bytes | None = None) -> bytes:
+        return format_document(document).encode("utf-8")
+
+
+class SpiceAdapter(Adapter):
+    id = "ltspice"
+    extensions = (".asc",)
+
+    def parse(self, data: bytes) -> Document:
+        return _parse_sheet(data, self.id)
+
+    def render(self, document: Document, original: bytes | None = None) -> bytes:
+        return format_document(document).encode("utf-8")
 
 
 def invoke(argv: list[str]) -> tuple[int, str, str]:
