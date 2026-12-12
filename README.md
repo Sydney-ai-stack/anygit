@@ -43,7 +43,7 @@ git merge
 
 `git merge` in this clone runs the merge driver after `anygit init`. GitHub's merge button never does. A merge on GitHub's servers does not run custom merge drivers. Merge locally, then push.
 
-`anygit init` adds the `*.asc` attribute when it finds an `.asc` file that starts with `Version 4` or contains `SYMATTR`. That attribute is the glob `*.asc`.
+`anygit init` wires each LTspice sheet by its own path. The file counts when, after a leading UTF-8 BOM, it starts with `Version 4` or contains `SYMATTR`. There is no `*.asc` pattern. A PGP `KEYS.asc` stays untouched.
 
 ## What stays in your hands
 
@@ -124,7 +124,7 @@ git merge
 
 在已经运行过 `anygit init` 的克隆里，`git merge` 会调用合并驱动。GitHub 的合并按钮不会。GitHub 服务器上的合并不运行自定义合并驱动。请在本地合并，再推送。
 
-`anygit init` 在发现以 `Version 4` 开头或包含 `SYMATTR` 的 `.asc` 文件时，写入 `*.asc` 这条通配属性。
+`anygit init` 按路径接入每一份 LTspice 图纸。跳过开头的 UTF-8 BOM 之后，文件以 `Version 4` 开头或包含 `SYMATTR` 才算数。不会写入 `*.asc` 通配。PGP 的 `KEYS.asc` 保持不动。
 
 ### 仍由你掌握的部分
 

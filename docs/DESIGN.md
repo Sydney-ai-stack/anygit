@@ -63,16 +63,17 @@ git diff / git merge
         |
         v
 .gitattributes
-  *.<ext> diff=anygit-<id> merge=anygit-<id>
+  *.kicad_sch diff=anygit-kicad_sch merge=anygit-kicad_sch
+  path/sheet.asc diff=anygit-ltspice merge=anygit-ltspice
         |
         +-- diff driver (textconv, read-only)
-        |     anygit textconv <file>
+        |     anygit textconv -- <file>
         |       -> registry lookup by extension
         |       -> Adapter.parse
         |       -> normalized text on stdout
         |
         +-- merge driver
-              anygit merge-driver --format <id> %O %A %B %P
+              anygit merge-driver --format <id> -- %O %A %B %P
                 -> Adapter.parse on ancestor, current, other
                 -> Adapter.merge
                 -> Adapter.render written to current (%A)
@@ -91,7 +92,7 @@ git diff / git merge
 | `anygit new-adapter NAME` | Write a skeleton module, a test, and `tests/fixtures/<name>/`. |
 | `anygit test-adapter NAME` | Run conformance on that adapter's fixtures. Exit non-zero on failure. |
 
-Git appends the path to the textconv command, so the configured command is `anygit textconv`. The merge-driver argument order is Git's `%O %A %B %P` after `--format`.
+Git appends the path after `--`, so the configured textconv command is `anygit textconv --`. The merge driver is `anygit merge-driver --format <id> -- %O %A %B %P`. `merge.anygit-<id>.recursive` is set to `anygit-<id>`.
 
 ### Registry
 
@@ -107,18 +108,19 @@ For each detected adapter and each of its patterns, and only when a matching fil
 
 ```text
 *.kicad_sch diff=anygit-kicad_sch merge=anygit-kicad_sch
-*.asc diff=anygit-ltspice merge=anygit-ltspice
+demo/amp.asc diff=anygit-ltspice merge=anygit-ltspice
 ```
 
-`init` adds the `*.asc` pattern when at least one `.asc` file qualifies. A file qualifies when, after a leading UTF-8 BOM is skipped, the text starts with `Version 4` or contains `SYMATTR`. A file that does not qualify, such as a PGP `KEYS.asc`, does not by itself add that pattern. The line that is written is the glob `*.asc`, not a per-path exception.
+KiCad uses the extension glob. LTspice does not. An `.asc` file is wired by its own path, and only after a header check: a leading UTF-8 BOM is skipped, then the text must start with `Version 4` or contain `SYMATTR`. `init` never writes a repo-wide `*.asc` pattern. A PGP `KEYS.asc` fails that check and stays untouched. Symlinks and other non-regular files are skipped.
 
 Local config for KiCad, with the same shape for `ltspice`:
 
 ```text
-git config --local diff.anygit-kicad_sch.textconv "anygit textconv"
+git config --local diff.anygit-kicad_sch.textconv "anygit textconv --"
 git config --local diff.anygit-kicad_sch.cachetextconv true
 git config --local merge.anygit-kicad_sch.name "Anygit kicad_sch merge"
-git config --local merge.anygit-kicad_sch.driver "anygit merge-driver --format kicad_sch %O %A %B %P"
+git config --local merge.anygit-kicad_sch.driver "anygit merge-driver --format kicad_sch -- %O %A %B %P"
+git config --local merge.anygit-kicad_sch.recursive anygit-kicad_sch
 ```
 
 When no format adapter is installed, `init` still succeeds. `.gitattributes` stays absent, or it contains no Anygit lines.
@@ -319,6 +321,8 @@ The process exits non-zero if any check fails.
 
 ## External JSON protocol
 
+This is the contract implemented in `src/anygit/external.py`.
+
 An external adapter is an executable configured with repository-local Git config only (never `--global`):
 
 ```text
@@ -326,13 +330,29 @@ git config --local anygit.adapter.<id>.command "<executable> [args]"
 git config --local anygit.adapter.<id>.extensions ".widget .other"
 ```
 
-`extensions` may use spaces or commas. The command string is split into arguments and the executable is spawned directly. It is not invoked through a shell. The executable is not a vendor SDK and is not copied into this repository.
+`extensions` may use spaces or commas. The command string is split into arguments. The process is not invoked through a shell. The executable is not a vendor SDK and is not copied into this repository.
 
-Anygit writes one UTF-8 JSON object to the executable's stdin and reads one UTF-8 JSON object from stdout. It waits up to 30 seconds. Empty stdout is a failure. Requests use `"version": 1`.
+Anygit writes one UTF-8 JSON object to the executable's stdin and reads one UTF-8 JSON object from stdout. Requests use `"version": 1`.
 
-`parse` and `render` are required. `diff` and `merge` are optional. When the executable does not implement an optional operation, it responds with `{"ok": false, "error": "unsupported"}` and Anygit uses the built-in field-level diff and merge on the parsed documents. Any other failure is `{"version": 1, "ok": false, "error": "<message>"}`. Success objects set `"ok": true`.
+`parse` and `render` are required. `diff` and `merge` are optional: respond with `{"ok": false, "error": "unsupported"}` and Anygit uses the built-in field-level diff and merge on the parsed documents. A failure is `{"version": 1, "ok": false, "error": "<message>"}`.
 
-Null field values are JSON `null`. `before`, `after`, `base`, `ours`, and `theirs` use the same document object as `parse`. `original_b64` is omitted when there is no surrounding file.
+`before`, `after`, `base`, `ours`, and `theirs` use the same document object as `parse`. Null field values on changes and conflicts are JSON `null`. `original_b64` is sent only when the caller has original bytes.
+
+The process must exit 0. `version` must be the integer 1 and `ok` must be a boolean. `data_b64` is standard base64, decoded with validation (`validate=True`), so a non-alphabet character or bad padding is an error. Missing required fields, a non-zero exit, a different version, or more than 8 MiB of output is an error. Stdout and stderr are each capped at 8 MiB (`8 * 1024 * 1024` bytes). The whole exchange, including waiting for the process to exit, is limited to 30 seconds. A non-zero exit is reported before the body is parsed. Empty stdout, non-UTF-8 output, and a JSON value that is not an object are errors.
+
+Required response fields:
+
+| Operation | Required on success |
+| --- | --- |
+| every response | `version` (integer `1`), `ok` (boolean) |
+| `parse` | `document` |
+| `render` | `data_b64` (string) |
+| `diff` | `changes` |
+| `merge` | `document`, `conflicts` |
+
+`document` is an object and must include `components`. Each component key is a non-empty string. Each field name is a string and each field value is a string. `format_id`, when present and not null, is a string; otherwise the configured adapter id is used.
+
+Each change object must include `key`, `field`, `before`, and `after`. Each conflict object must include `key`, `field`, `base`, `ours`, and `theirs`. `key` and `field` are strings. `before`, `after`, `base`, `ours`, and `theirs` are strings or `null`, and the keys must be present. `changes` and `conflicts` are arrays of objects.
 
 `parse`:
 
@@ -364,7 +384,7 @@ Null field values are JSON `null`. `before`, `after`, `base`, `ours`, and `their
 {"version": 1, "ok": true, "changes": [{"key": "R12", "field": "value", "before": "10k", "after": "4.7k"}]}
 ```
 
-`merge` (optional):
+`merge` (optional). `base`, `ours`, and `theirs` are document objects:
 
 ```json
 {"version": 1, "op": "merge", "base": {}, "ours": {}, "theirs": {}}
@@ -373,6 +393,8 @@ Null field values are JSON `null`. `before`, `after`, `base`, `ours`, and `their
 ```json
 {"version": 1, "ok": true, "document": {"format_id": "<id>", "components": {}}, "conflicts": [{"key": "R12", "field": "value", "base": "10k", "ours": "4.7k", "theirs": "1k"}]}
 ```
+
+An unsupported optional operation still has to exit 0 and still has to send `"version": 1` and `"ok": false`, with `"error": "unsupported"`. Any other `error` string is a failure. An empty or non-string `error` is reported as a failure.
 
 Python packages can register without an executable. The entry-point group `anygit.adapters` loads an Adapter instance, an Adapter subclass, or a zero-argument factory. Package scan of `anygit.adapters` still runs.
 
