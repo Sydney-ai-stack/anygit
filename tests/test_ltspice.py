@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from anygit.adapters.ltspice import ADAPTER
 from anygit.registry import by_id, reset
 
@@ -143,13 +145,15 @@ def test_anygit_diff_prints_value_change(tmp_path: Path) -> None:
     assert proc.stdout == "R12 value 10k -> 4.7k\n"
 
 
-def test_clean_merge_driver(tmp_path: Path) -> None:
+def _merge_driver(
+    tmp_path: Path, base: bytes, ours: bytes, theirs: bytes
+) -> tuple[subprocess.CompletedProcess[str], bytes]:
     ancestor = tmp_path / "base.asc"
     current = tmp_path / "ours.asc"
     other = tmp_path / "theirs.asc"
-    ancestor.write_bytes(BASE.read_bytes())
-    current.write_bytes(VALUE_4K7.read_bytes())
-    other.write_bytes(TOLERANCE_5.read_bytes())
+    ancestor.write_bytes(base)
+    current.write_bytes(ours)
+    other.write_bytes(theirs)
     proc = _run(
         [
             "anygit",
@@ -163,11 +167,18 @@ def test_clean_merge_driver(tmp_path: Path) -> None:
         ],
         env=_env(tmp_path),
     )
+    return proc, current.read_bytes()
+
+
+def test_clean_merge_driver(tmp_path: Path) -> None:
+    proc, output = _merge_driver(
+        tmp_path, BASE.read_bytes(), VALUE_4K7.read_bytes(), TOLERANCE_5.read_bytes()
+    )
     assert proc.returncode == 0, proc.stderr
     assert proc.stderr == ""
-    merged = ADAPTER.parse(current.read_bytes())
+    merged = ADAPTER.parse(output)
     assert merged.components["R12"] == {"value": "4.7k", "tolerance": "5%"}
-    text = current.read_text(encoding="utf-8")
+    text = output.decode("utf-8")
     assert "WIRE 144 128 144 80" in text
     assert "SYMATTR Value 4.7k" in text
     assert "tol=5%" in text
@@ -175,30 +186,63 @@ def test_clean_merge_driver(tmp_path: Path) -> None:
 
 
 def test_merge_driver_reports_value_conflict(tmp_path: Path) -> None:
-    ancestor = tmp_path / "base.asc"
-    current = tmp_path / "ours.asc"
-    other = tmp_path / "theirs.asc"
-    ancestor.write_bytes(BASE.read_bytes())
-    current.write_bytes(VALUE_4K7.read_bytes())
-    other.write_bytes(VALUE_1K.read_bytes())
-    proc = _run(
-        [
-            "anygit",
-            "merge-driver",
-            "--format",
-            "ltspice",
-            str(ancestor),
-            str(current),
-            str(other),
-            "demo.asc",
-        ],
-        env=_env(tmp_path),
+    proc, output = _merge_driver(
+        tmp_path, BASE.read_bytes(), VALUE_4K7.read_bytes(), VALUE_1K.read_bytes()
     )
     assert proc.returncode == 1, proc.stderr
     assert proc.stderr == f"anygit conflict: demo.asc\n{CONFLICT_LINE}\n"
-    merged = ADAPTER.parse(current.read_bytes())
+    merged = ADAPTER.parse(output)
     assert merged.components["R12"]["value"] == "4.7k"
     assert merged.components["R12"]["tolerance"] == "1%"
+
+
+def test_merge_driver_copies_incoming_symbol(tmp_path: Path) -> None:
+    base = BASE.read_bytes()
+    ours = VALUE_4K7.read_bytes()
+    capacitor = (
+        b"SYMBOL cap 416 80 R90\n"
+        b"WINDOW 0 32 32 VBottom 2\n"
+        b"WINDOW 3 40 32 VTop 2\n"
+        b"SYMATTR InstName C1\n"
+        b"SYMATTR Value   100n\n"
+        b"SYMATTR SpiceModel C0G\n"
+        b"SYMATTR SpiceLine Rser=10m tol=5%\n"
+    )
+    proc, output = _merge_driver(tmp_path, base, ours, base + capacitor)
+    assert proc.returncode == 0, proc.stderr
+    assert output == ours + capacitor
+
+
+def test_merge_driver_preserves_tran(tmp_path: Path) -> None:
+    base = BASE.read_bytes()
+    ours = VALUE_4K7.read_bytes()
+    theirs = base.replace(b"!.op", b"!.tran 1m")
+    proc, output = _merge_driver(tmp_path, base, ours, theirs)
+    assert proc.returncode == 0, proc.stderr
+    assert output == ours.replace(b"!.op", b"!.tran 1m")
+
+
+def test_merge_driver_rejects_truncated_symbol(tmp_path: Path) -> None:
+    base = BASE.read_bytes()
+    ours = base.replace(b"!.op", b"!.tran 1m")
+    theirs = base.split(b"WINDOW", 1)[0]
+    proc, output = _merge_driver(tmp_path, base, ours, theirs)
+    assert proc.returncode != 0
+    assert output == ours
+
+
+@pytest.mark.parametrize(
+    "bom,value", [(b"", "4.7k"), (b"", "2µ"), (b"\xff\xfe", "2µ")]
+)
+def test_merge_driver_preserves_utf16le(tmp_path: Path, bom: bytes, value: str) -> None:
+    text = BASE.read_text(encoding="utf-8").replace("\n", "\r\n")
+    base = bom + text.encode("utf-16-le")
+    edited = text.replace("10k", value)
+    ours = bom + edited.encode("utf-16-le")
+    theirs = bom + text.replace("tol=1%", "tol=5%").encode("utf-16-le")
+    proc, output = _merge_driver(tmp_path, base, ours, theirs)
+    assert proc.returncode == 0, proc.stderr
+    assert output == bom + edited.replace("tol=1%", "tol=5%").encode("utf-16-le")
 
 
 def test_git_diff_shows_semantic_value_change(tmp_path: Path) -> None:
