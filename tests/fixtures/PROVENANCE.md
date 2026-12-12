@@ -9,3 +9,8 @@ samples, company data, or personal data.
 
 | Path | Source | License |
 | --- | --- | --- |
+| kicad/base.kicad_sch | generated for Anygit tests | Apache-2.0 |
+| kicad/r12_footprint_0603.kicad_sch | generated for Anygit tests | Apache-2.0 |
+| kicad/r12_value_1k.kicad_sch | generated for Anygit tests | Apache-2.0 |
+| kicad/r12_value_4k7.kicad_sch | generated for Anygit tests | Apache-2.0 |
+| examples/demo/demo.kicad_sch | generated for Anygit tests | Apache-2.0 |
