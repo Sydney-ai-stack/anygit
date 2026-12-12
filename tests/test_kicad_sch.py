@@ -153,10 +153,20 @@ def test_value_conflict_keeps_ours_and_reports_stderr(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "anygit conflict: demo.kicad_sch\n" in result.stderr
     assert "R12 value: base='10k' ours='4.7k' theirs='1k'\n" in result.stderr
-    merged = ADAPTER.parse(current.read_bytes())
-    assert merged.components[SYMBOL_UUID]["value"] == "4.7k"
-    assert merged.components[SYMBOL_UUID]["footprint"] == FOOTPRINT_0805
-    assert b'"1k"' not in current.read_bytes()
+    merged = current.read_bytes()
+    assert b"<<<<<<< ours\n" in merged
+    assert b'    (property "Value" "4.7k"\n' in merged
+    assert b"||||||| base\n" in merged
+    assert b'    (property "Value" "10k"\n' in merged
+    assert b"=======\n" in merged
+    assert b'    (property "Value" "1k"\n' in merged
+    assert b">>>>>>> theirs\n" in merged
+    assert merged.count(b"<<<<<<< ours\n") == 1
+    assert FOOTPRINT_0805.encode() in merged
+    assert MARKER in merged
+    assert WIRE_UUID in merged
+    with pytest.raises(ValueError, match="unclosed list"):
+        ADAPTER.parse(merged)
 
 
 def test_git_diff_shows_semantic_value_change(tmp_path: Path) -> None:
@@ -174,12 +184,20 @@ def test_git_diff_shows_semantic_value_change(tmp_path: Path) -> None:
     assert init.returncode == 0, init.stderr
     attributes = (repo / ".gitattributes").read_text(encoding="utf-8")
     assert "*.kicad_sch diff=anygit-kicad_sch merge=anygit-kicad_sch\n" in attributes
+    textconv = _git(repo, "config", "--local", "--get", "diff.anygit-kicad_sch.textconv")
+    assert textconv.stdout.strip() == "anygit textconv --"
 
     text = schematic.read_text(encoding="utf-8")
     assert text.count('"10k"') == 1
     schematic.write_text(text.replace('"10k"', '"4.7k"', 1), encoding="utf-8", newline="\n")
 
     diff = _git(repo, "diff", "--", "demo.kicad_sch")
+    assert "no adapter" not in diff.stderr
+    assert diff.stderr == ""
+    before = f"{SYMBOL_UUID} footprint={FOOTPRINT_0805} reference=R12 value=10k"
+    after = f"{SYMBOL_UUID} footprint={FOOTPRINT_0805} reference=R12 value=4.7k"
+    assert before in diff.stdout
+    assert after in diff.stdout
     assert "R12" in diff.stdout
     assert "10k" in diff.stdout
     assert "4.7k" in diff.stdout
