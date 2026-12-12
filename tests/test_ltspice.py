@@ -191,9 +191,12 @@ def test_merge_driver_reports_value_conflict(tmp_path: Path) -> None:
     )
     assert proc.returncode == 1, proc.stderr
     assert proc.stderr == f"anygit conflict: demo.asc\n{CONFLICT_LINE}\n"
-    merged = ADAPTER.parse(output)
-    assert merged.components["R12"]["value"] == "4.7k"
-    assert merged.components["R12"]["tolerance"] == "1%"
+    text = output.decode("utf-8")
+    assert "<<<<<<< ours\nSYMATTR Value 4.7k\n" in text
+    assert "||||||| base\nSYMATTR Value 10k\n" in text
+    assert "=======\nSYMATTR Value 1k\n>>>>>>> theirs\n" in text
+    assert "SYMATTR SpiceLine tol=1%\n" in text
+    assert "SYMATTR InstName R12\n" in text
 
 
 def test_merge_driver_copies_incoming_symbol(tmp_path: Path) -> None:
@@ -227,8 +230,17 @@ def test_merge_driver_rejects_truncated_symbol(tmp_path: Path) -> None:
     ours = base.replace(b"!.op", b"!.tran 1m")
     theirs = base.split(b"WINDOW", 1)[0]
     proc, output = _merge_driver(tmp_path, base, ours, theirs)
-    assert proc.returncode != 0
-    assert output == ours
+    assert proc.returncode == 1, proc.stderr
+    assert "cannot parse theirs" in proc.stderr
+    assert "missing InstName" in proc.stderr
+    text = output.decode("utf-8")
+    assert text.startswith("Version 4\n")
+    assert "<<<<<<< ours\n" in text
+    assert "!.tran 1m\n" in text
+    assert ">>>>>>> theirs\n" in text
+    theirs_section = text.split("=======\n", 1)[1].split(">>>>>>> theirs", 1)[0]
+    assert "SYMATTR InstName" not in theirs_section
+    assert "SYMBOL" not in theirs_section
 
 
 @pytest.mark.parametrize(
@@ -267,10 +279,13 @@ def test_git_diff_shows_semantic_value_change(tmp_path: Path) -> None:
     init = _run(["anygit", "init", str(repo)], env=env)
     assert init.returncode == 0, init.stderr
     attributes = (repo / ".gitattributes").read_text(encoding="utf-8")
-    assert "diff=anygit-ltspice" in attributes
-    assert "merge=anygit-ltspice" in attributes
+    assert "demo.asc diff=anygit-ltspice merge=anygit-ltspice\n" in attributes
     driver = git("config", "--local", "--get", "diff.anygit-ltspice.textconv")
-    assert driver.stdout.strip() == "anygit textconv"
+    assert driver.stdout.strip() == "anygit textconv --"
+    merge_driver = git("config", "--local", "--get", "merge.anygit-ltspice.driver")
+    assert merge_driver.stdout.strip() == (
+        "anygit merge-driver --format ltspice -- %O %A %B %P"
+    )
 
     sheet.write_bytes(VALUE_4K7.read_bytes())
     diff = _run(["git", "--no-pager", "diff"], cwd=repo, env=env)
