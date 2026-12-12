@@ -12,7 +12,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from anygit.adapter import Adapter, Conflict, Document, DuplicateKeyError
-from anygit.diffing import format_changes, format_document
+from anygit.diffing import format_changes, format_document, format_unmodeled
 from anygit.registry import by_id, discover, for_path
 from anygit.repo import init_repository
 
@@ -148,7 +148,7 @@ def _cmd_textconv(args: argparse.Namespace) -> int:
         if b"<<<<<<< ours" in data and b">>>>>>> theirs" in data:
             text = data.decode("utf-8", errors="backslashreplace")
         else:
-            text = format_document(adapter.parse(data))
+            text = format_document(adapter.parse(data), source=data)
     except DuplicateKeyError:
         text = data.decode("utf-8", errors="backslashreplace")
     except (OSError, ValueError, UnicodeError) as exc:
@@ -168,7 +168,7 @@ def _write_textconv_fallback(path: Path) -> None:
         data = path.read_bytes()
     except OSError:
         return
-    text = data.decode("utf-8", errors="replace")
+    text = data.decode("utf-8", errors="backslashreplace")
     sys.stdout.write(text)
     if text and not text.endswith("\n"):
         sys.stdout.write("\n")
@@ -182,16 +182,20 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         _error(f"no adapter for {path_a.name}")
         return 2
     try:
-        before = adapter.parse(path_a.read_bytes())
-        after = adapter.parse(path_b.read_bytes())
+        before_bytes = path_a.read_bytes()
+        after_bytes = path_b.read_bytes()
+        before = adapter.parse(before_bytes)
+        after = adapter.parse(after_bytes)
         changes = adapter.diff(before, after)
     except (OSError, ValueError, UnicodeError) as exc:
         _error(str(exc))
         return 2
     text = format_changes(changes)
+    if not text and before_bytes != after_bytes:
+        text = format_unmodeled(before_bytes, after_bytes)
     if text:
         sys.stdout.write(text)
-    return 1 if changes else 0
+    return 1 if text else 0
 
 
 def _cmd_merge(args: argparse.Namespace) -> int:

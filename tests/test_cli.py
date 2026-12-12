@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import pkgutil
@@ -164,8 +165,8 @@ def test_init_wires_detected_adapters_and_is_idempotent(
     assert init_repository(git_repo) == 0
     attributes = (git_repo / ".gitattributes").read_text(encoding="utf-8")
     assert attributes == (
+        '"/amp.asc" diff=anygit-ltspice merge=anygit-ltspice\n'
         "*.kicad_sch diff=anygit-kicad_sch merge=anygit-kicad_sch\n"
-        "amp.asc diff=anygit-ltspice merge=anygit-ltspice\n"
     )
     assert "*.asc" not in attributes
     assert _config(git_repo, "diff.anygit-kicad_sch.textconv") == "anygit textconv --"
@@ -201,7 +202,7 @@ def test_init_updates_existing_attribute_line(
     (git_repo / ".gitattributes").write_text(
         "# keep\n"
         "*.bin binary\n"
-        "*.kicad_sch filter=lfs diff=other eol=lf -text\n"
+        "*.kicad_sch filter=lfs eol=lf -text\n"
         "*.kicad_sch diff=again\n",
         encoding="utf-8",
     )
@@ -209,8 +210,8 @@ def test_init_updates_existing_attribute_line(
     assert (git_repo / ".gitattributes").read_text(encoding="utf-8") == (
         "# keep\n"
         "*.bin binary\n"
-        "*.kicad_sch filter=lfs diff=anygit-kicad_sch eol=lf -text merge=anygit-kicad_sch\n"
-        "*.kicad_sch diff=anygit-kicad_sch merge=anygit-kicad_sch\n"
+        "*.kicad_sch filter=lfs eol=lf -text diff=anygit-kicad_sch merge=anygit-kicad_sch\n"
+        "*.kicad_sch diff=again\n"
     )
 
 
@@ -231,7 +232,7 @@ def test_init_wires_asc_that_contains_symattr_without_version(
     (git_repo / "amp.asc").write_text("SYMBOL\nSYMATTR InstName R12\n", encoding="utf-8")
     assert init_repository(git_repo) == 0
     text = (git_repo / ".gitattributes").read_text(encoding="utf-8")
-    assert text == "amp.asc diff=anygit-ltspice merge=anygit-ltspice\n"
+    assert text == '"/amp.asc" diff=anygit-ltspice merge=anygit-ltspice\n'
     assert "*.asc" not in text
 
 
@@ -245,7 +246,7 @@ def test_init_wires_when_one_asc_qualifies(
     text = (git_repo / ".gitattributes").read_text(encoding="utf-8")
     assert "notes.asc" not in text
     assert "*.asc" not in text
-    assert "amp.asc diff=anygit-ltspice merge=anygit-ltspice\n" in text
+    assert '"/amp.asc" diff=anygit-ltspice merge=anygit-ltspice\n' in text
 
 
 def test_init_creates_a_repository(tmp_path: Path) -> None:
@@ -288,7 +289,8 @@ def test_textconv_diff_and_merge_driver(
     code, out, err = invoke(["textconv", str(base)])
     assert code == 0
     assert err == ""
-    assert out == "R12 footprint=Old value=10k\n"
+    digest = hashlib.sha256(base.read_bytes()).hexdigest()
+    assert out == f"R12 footprint=Old value=10k\nunmodeled {digest}\n"
 
     code, out, err = invoke(["diff", str(base), str(ours)])
     assert code == 1
@@ -438,8 +440,8 @@ def test_init_wires_ltspice_per_path_and_leaves_pgp_keys(
     text = (git_repo / ".gitattributes").read_text(encoding="utf-8")
     assert "KEYS.asc" not in text
     assert "*.asc" not in text
-    assert "sheets/amp.asc diff=anygit-ltspice merge=anygit-ltspice\n" in text
-    assert "my\\ sheet.asc diff=anygit-ltspice merge=anygit-ltspice\n" in text
+    assert '"/sheets/amp.asc" diff=anygit-ltspice merge=anygit-ltspice\n' in text
+    assert '"/my sheet.asc" diff=anygit-ltspice merge=anygit-ltspice\n' in text
     again = text
     assert init_repository(git_repo) == 0
     assert (git_repo / ".gitattributes").read_text(encoding="utf-8") == again

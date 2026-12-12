@@ -59,7 +59,7 @@ def test_init_wires_utf16_sheet_and_binary_recursive(
     )
     assert init_repository(git_repo) == 0
     text = (git_repo / ".gitattributes").read_text(encoding="utf-8")
-    assert "amp.asc diff=anygit-ltspice merge=anygit-ltspice" in text
+    assert '"/amp.asc" diff=anygit-ltspice merge=anygit-ltspice' in text
     assert "KEYS.asc" not in text
     assert "*.asc" not in text
     assert _git(git_repo, "config", "--local", "--get", "merge.anygit-ltspice.recursive") == (
