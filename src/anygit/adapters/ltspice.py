@@ -6,8 +6,8 @@ reference designator. ``SYMATTR Value`` is the ``value`` field. A tolerance
 ``SYMATTR`` (``Tol``, or ``SpiceLine`` carrying ``tol=``) is the
 ``tolerance`` field.
 
-``diff`` and ``merge`` use the shared field-level rules on
-:class:`anygit.adapter.Adapter`.
+Tier b: only ``parse`` and ``render`` are format-specific. ``diff`` and
+``merge`` use the shared field-level rules on :class:`anygit.adapter.Adapter`.
 """
 
 from __future__ import annotations
