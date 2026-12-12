@@ -39,7 +39,11 @@ def init_repository(path: Path) -> int:
     try:
         if not is_git_repo(path):
             git(path, ["init"])
-        wired = detect(path)
+        token = registry.push_lookup_root(path)
+        try:
+            wired = detect(path)
+        finally:
+            registry.pop_lookup_root(token)
         if not wired:
             return 0
         lines = {

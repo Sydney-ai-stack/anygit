@@ -1,8 +1,18 @@
 """Adapter interface and the shared field-level diff and merge.
 
 Identity is the engineer's reference designator (the component key), not a
-tool UUID. ``parse`` and ``render`` are format-specific. ``diff`` and
-``merge`` implement the phase-1 rules and can be overridden.
+tool UUID. Three tiers share this module:
+
+* Tier a, declarative: a TOML spec loaded by ``anygit.declarative``. The
+  generic engines parse and render. Diff and merge come from :class:`Adapter`.
+* Tier b, minimal code: subclass :class:`ParseSerializeAdapter` and implement
+  ``parse`` and ``serialize``. Diff, merge, textconv, and the merge driver
+  come from core.
+* Tier c, custom: subclass :class:`Adapter` and implement ``parse`` and
+  ``render``, overriding ``diff`` or ``merge`` when the format needs its own
+  rules. This class is that tier.
+
+``diff`` and ``merge`` implement the phase-1 rules and can be overridden.
 """
 
 from __future__ import annotations
@@ -41,12 +51,14 @@ class MergeResult:
 
 
 class Adapter:
-    """Base class for a format adapter.
+    """Tier c: a format adapter with its own parse, render, and merge rules.
 
     Subclasses set ``id`` and ``extensions`` (leading dot included, for
     example ``(\".kicad_sch\",)``) and implement ``parse`` and ``render``.
+    ``diff`` and ``merge`` already implement field-level three-way merge.
     """
 
+    tier = "c"
     id: str
     extensions: tuple[str, ...] = ()
 
@@ -208,3 +220,19 @@ def _delete_conflicts(
                 Conflict(key=key, field=field, base=before, ours=None, theirs=edited)
             )
     return conflicts
+
+
+class ParseSerializeAdapter(Adapter):
+    """Tier b: implement ``parse`` and ``serialize`` only.
+
+    ``render`` calls ``serialize``. Diff, merge, conflict reporting, textconv,
+    and the merge driver are the tier-c implementations on :class:`Adapter`.
+    """
+
+    tier = "b"
+
+    def serialize(self, document: Document, original: bytes | None = None) -> bytes:
+        raise NotImplementedError
+
+    def render(self, document: Document, original: bytes | None = None) -> bytes:
+        return self.serialize(document, original)

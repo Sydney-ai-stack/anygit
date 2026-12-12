@@ -86,6 +86,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print one adapter id per line",
     )
     adapters_parser.set_defaults(handler=_cmd_adapters)
+
+    new_parser = sub.add_parser(
+        "new-adapter",
+        help="Write a tier-b adapter module, test, and fixtures",
+    )
+    new_parser.add_argument("name", help="Adapter id, a lowercase identifier")
+    new_parser.set_defaults(handler=_cmd_new_adapter)
+
+    test_parser = sub.add_parser(
+        "test-adapter",
+        help="Run round-trip, diff, and merge checks for an adapter",
+    )
+    test_parser.add_argument("name", help="Adapter id")
+    test_parser.set_defaults(handler=_cmd_test_adapter)
     return parser
 
 
@@ -157,6 +171,64 @@ def _cmd_adapters(_args: argparse.Namespace) -> int:
     if ids:
         sys.stdout.write("\n".join(ids) + "\n")
     return 0
+
+
+def _cmd_new_adapter(args: argparse.Namespace) -> int:
+    from anygit.scaffold import new_adapter
+
+    try:
+        written = new_adapter(args.name)
+    except (OSError, ValueError) as exc:
+        _error(str(exc))
+        return 2
+    for path in written:
+        sys.stdout.write(f"{path}\n")
+    return 0
+
+
+def _cmd_test_adapter(args: argparse.Namespace) -> int:
+    from anygit.conformance import check_adapter, fixtures_dir
+
+    try:
+        adapter = _resolve_adapter(args.name)
+        fixtures = fixtures_dir(args.name)
+        failures = check_adapter(adapter, fixtures)
+    except (OSError, ValueError, LookupError, FileNotFoundError) as exc:
+        _error(str(exc))
+        return 2
+    if failures:
+        for failure in failures:
+            _error(failure)
+        return 1
+    sys.stdout.write(f"anygit: {args.name} conforms\n")
+    return 0
+
+
+def _resolve_adapter(name: str):
+    import importlib.util
+
+    from anygit.registry import reset
+
+    reset()
+    adapter = by_id(name)
+    if adapter is not None:
+        return adapter
+    for candidate in (Path.cwd(), *Path.cwd().parents):
+        module_path = candidate / "src" / "anygit" / "adapters" / f"{name}.py"
+        if not module_path.is_file():
+            continue
+        spec = importlib.util.spec_from_file_location(
+            f"anygit_external_adapter_{name}", module_path
+        )
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        loaded = getattr(module, "ADAPTER", None)
+        if loaded is None:
+            raise LookupError(f"no adapter named {name}")
+        return loaded
+    raise LookupError(f"no adapter named {name}")
 
 
 def _write_conflicts(pathname: str, conflicts: list[Conflict]) -> None:

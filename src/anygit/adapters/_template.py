@@ -1,4 +1,8 @@
-"""Copy this module to add a format adapter.
+"""Copy this module to add a custom (tier c) format adapter.
+
+Prefer a declarative TOML spec (tier a) or ``anygit new-adapter`` (tier b)
+when the format is entities with an identity field. Use this template when
+parse, render, or merge needs format-specific rules.
 
 1. Copy ``_template.py`` to ``src/anygit/adapters/<format>.py``.
    The module name must not start with ``_``; underscore modules are not

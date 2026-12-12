@@ -18,6 +18,16 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+@pytest.fixture(autouse=True)
+def _reset_adapter_registry():
+    """Keep discovery from leaking external adapters across tests."""
+    from anygit.registry import reset
+
+    reset()
+    yield
+    reset()
+
+
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
     """A temporary repository with a local identity and no global config writes."""

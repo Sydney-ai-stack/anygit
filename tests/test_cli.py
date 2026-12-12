@@ -85,7 +85,15 @@ def test_cli_help_lists_commands() -> None:
     code, out, err = invoke(["--help"])
     assert code == 0
     assert err == ""
-    for name in ("init", "textconv", "diff", "merge-driver", "adapters"):
+    for name in (
+        "init",
+        "textconv",
+        "diff",
+        "merge-driver",
+        "adapters",
+        "new-adapter",
+        "test-adapter",
+    ):
         assert name in out
     assert "Anygit" in out
 
