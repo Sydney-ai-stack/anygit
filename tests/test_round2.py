@@ -342,6 +342,97 @@ def test_conformance_rejects_destructive_renderers(tmp_path: Path) -> None:
     assert any("unmodeled" in item for item in flipped)
 
 
+def test_version_41_and_bomless_utf16be_are_sheets(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("anygit.registry.discover", lambda: [_Spice()])
+    plain = git_repo / "plain.asc"
+    plain.write_text("Version 4.1\nSHEET 1 880 680\n", encoding="utf-8")
+    wide = git_repo / "wide.asc"
+    wide.write_bytes("Version 4.1\nSHEET 1 880 680\n".encode("utf-16-be"))
+    decoy = git_repo / "longer.asc"
+    decoy.write_text("Version 4.10\nSHEET 1 1 1\n", encoding="utf-8")
+    assert is_spice_sheet(plain)
+    assert is_spice_sheet(wide)
+    assert not is_spice_sheet(decoy)
+    assert init_repository(git_repo) == 0
+    assert _wired(git_repo, "plain.asc")
+    assert _wired(git_repo, "wide.asc")
+    assert not _wired(git_repo, "longer.asc")
+
+
+def test_recursive_binary_migration_is_gated_on_the_driver_name(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from anygit import repo as repo_module
+
+    assert repo_module.RECURSIVE_DRIVER == "binary"
+    _sheet(git_repo / "amp.asc")
+    monkeypatch.setattr("anygit.registry.discover", lambda: [_Spice()])
+    for key, value in (
+        ("merge.anygit-stale.recursive", "binary"),
+        ("merge.anygit-kept.recursive", "text"),
+        ("merge.custom.recursive", "binary"),
+    ):
+        _git_bytes(git_repo, "config", "--local", key, value)
+    assert init_repository(git_repo) == 0
+    assert _config(git_repo, "merge.anygit-stale.recursive") == "binary"
+    assert _config(git_repo, "merge.anygit-ltspice.recursive") == "binary"
+    assert _config(git_repo, "merge.custom.recursive") == "binary"
+
+    monkeypatch.setattr(repo_module, "RECURSIVE_DRIVER", "pending-recursive")
+    assert init_repository(git_repo) == 0
+    assert _config(git_repo, "merge.anygit-stale.recursive") == "pending-recursive"
+    assert _config(git_repo, "merge.anygit-ltspice.recursive") == "pending-recursive"
+    assert _config(git_repo, "merge.anygit-kept.recursive") == "text"
+    assert _config(git_repo, "merge.custom.recursive") == "binary"
+
+
+def test_merge_driver_registration_passes_marker_size(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from anygit.cli import build_parser
+
+    monkeypatch.setattr("anygit.registry.discover", lambda: [_Sheet()])
+    (git_repo / "board.kicad_sch").write_text("R12 value=10k\n", encoding="utf-8")
+    assert init_repository(git_repo) == 0
+    command = _config(git_repo, "merge.anygit-kicad_sch.driver")
+    assert command.endswith("%O %A %B %P %L")
+    parsed = build_parser().parse_args(
+        ["merge-driver", "--format", "kicad_sch", "--", "o", "a", "b", "demo.kicad_sch", "14"]
+    )
+    assert parsed.marker_size == "14"
+    base = tmp_path / "base"
+    ours = tmp_path / "ours"
+    theirs = tmp_path / "theirs"
+    base.write_bytes(b"x\ny\nz\n")
+    ours.write_bytes(b"ours\ny\nz\n")
+    theirs.write_bytes(b"x\ny\ntheirs\n")
+    argv = [
+        "merge-driver",
+        "--format",
+        "missing",
+        "--",
+        str(base),
+        str(ours),
+        str(theirs),
+        "file",
+    ]
+    code, _out, err = invoke(argv)
+    untouched = ours.read_bytes()
+    ours.write_bytes(b"ours\ny\nz\n")
+    code_sized, _out, err_sized = invoke([*argv, "7"])
+    assert code == 1 and code_sized == 1
+    assert "unrecognized" not in err and "unrecognized" not in err_sized
+    assert ours.read_bytes() == untouched
+
+
+def _config(repo: Path, key: str) -> str:
+    result = _git_bytes(repo, "config", "--local", "--get", key)
+    assert result.returncode == 0
+    return result.stdout.decode().strip()
+
+
 def test_textconv_distinguishes_invalid_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

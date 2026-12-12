@@ -23,6 +23,13 @@ class GitError(RuntimeError):
     """Git is missing or a git command failed."""
 
 
+# Virtual-ancestor driver installed as merge.anygit-<id>.recursive.
+# Stays the built-in "binary" driver until the owner names the dedicated
+# recursive anygit driver. init rewrites an existing
+# merge.anygit*.recursive=binary value only when this is not "binary".
+RECURSIVE_DRIVER = "binary"
+
+
 @dataclass(frozen=True)
 class WiredAdapter:
     adapter: Adapter
@@ -52,6 +59,7 @@ def init_repository(path: Path) -> int:
         finally:
             registry.pop_lookup_root(token)
         if not wired:
+            _migrate_recursive_drivers(path)
             return 0
         drivers: dict[str, str] = {}
         for item in wired:
@@ -63,6 +71,7 @@ def init_repository(path: Path) -> int:
         update_gitattributes(path, drivers)
         for item in wired:
             configure_adapter(path, item.adapter)
+        _migrate_recursive_drivers(path)
     except (GitError, OSError) as exc:
         _error(str(exc))
         return 2
@@ -75,8 +84,10 @@ def detect(root: Path) -> list[WiredAdapter]:
     """Adapters that have at least one qualifying file under ``root``.
 
     ``.git`` is skipped. Non-regular files are skipped. An ``.asc`` file
-    counts only when its first line is ``Version 4`` or the file contains
-    ``SYMATTR``. It is then wired by a quoted path anchored at the
+    counts only when its first line is ``Version 4`` or ``Version 4.1``, or
+    the file contains ``SYMATTR``. UTF-16 sheets count with or without a
+    BOM, including big-endian text that has no BOM. It is then wired by a
+    quoted path anchored at the
     repository root, so glob characters and a nested copy of the same name
     do not match. A repo-wide ``*.asc`` pattern is never written.
     """
@@ -130,10 +141,11 @@ def is_spice_sheet(path: Path) -> bool:
 
 
 def _is_version_4(text: str) -> bool:
-    """True when the first line is ``Version 4``, not ``Version 40``."""
+    """True for a ``Version 4`` or ``Version 4.1`` header, not ``Version 40``."""
     if not text:
         return False
-    return text.splitlines()[0].rstrip(" \t") == "Version 4"
+    line = text.splitlines()[0].rstrip(" \t")
+    return line in {"Version 4", "Version 4.1"}
 
 
 def _decode_sheet(raw: bytes) -> str:
@@ -148,6 +160,11 @@ def _decode_sheet(raw: bytes) -> str:
             text = raw.decode("utf-16-le")
         except UnicodeError:
             text = raw.decode("utf-8", errors="replace")
+    elif _looks_utf16_be(raw):
+        try:
+            text = raw.decode("utf-16-be")
+        except UnicodeError:
+            text = raw.decode("utf-8", errors="replace")
     elif raw.startswith(b"\xef\xbb\xbf"):
         text = raw.decode("utf-8-sig", errors="replace")
     else:
@@ -158,12 +175,21 @@ def _decode_sheet(raw: bytes) -> str:
 
 
 def _looks_utf16_le(raw: bytes) -> bool:
+    return _utf16_nuls_on(raw, odd=True)
+
+
+def _looks_utf16_be(raw: bytes) -> bool:
+    """BOM-less UTF-16BE keeps NULs on the even bytes of ASCII text."""
+    return _utf16_nuls_on(raw, odd=False)
+
+
+def _utf16_nuls_on(raw: bytes, *, odd: bool) -> bool:
     sample = raw[:64]
     sample = sample[: len(sample) - (len(sample) % 2)]
     if len(sample) < 8:
         return False
-    odds = sample[1::2]
-    return odds.count(0) >= (len(odds) * 3) // 4
+    side = sample[1::2] if odd else sample[0::2]
+    return side.count(0) >= (len(side) * 3) // 4
 
 
 def update_gitattributes(root: Path, drivers: dict[str, str]) -> None:
@@ -216,11 +242,12 @@ def configure_adapter(root: Path, adapter: Adapter) -> None:
 
     The adapter id is interpolated into a command git later runs through a
     shell, so anything that is not a shell-safe identifier is refused.
-    ``--`` is placed before the filenames git appends. ``recursive`` is the
-    built-in binary driver so a criss-cross virtual ancestor does not run
-    this driver again and nest conflict markers. textconv is read-only. Phase 1 does
-    not install a clean or smudge filter, so committed bytes stay exactly
-    as the engineering tool wrote them.
+    ``--`` is placed before the filenames git appends. ``%L`` is the conflict
+    marker length git substitutes; registration passes it through and does
+    not choose the marker text. ``recursive`` is :data:`RECURSIVE_DRIVER`.
+    textconv is read-only. Phase 1 does not install a clean or smudge
+    filter, so committed bytes stay exactly as the engineering tool wrote
+    them.
     """
     ident = adapter.id
     if not valid_adapter_id(ident):
@@ -235,10 +262,66 @@ def configure_adapter(root: Path, adapter: Adapter) -> None:
             "config",
             "--local",
             f"merge.{driver}.driver",
-            f"anygit merge-driver --format {ident} -- %O %A %B %P",
+            f"anygit merge-driver --format {ident} -- %O %A %B %P %L",
         ],
     )
-    git(root, ["config", "--local", f"merge.{driver}.recursive", "binary"])
+    git(root, ["config", "--local", f"merge.{driver}.recursive", RECURSIVE_DRIVER])
+
+
+def _migrate_recursive_drivers(root: Path) -> None:
+    """Point stale anygit recursive entries at :data:`RECURSIVE_DRIVER`.
+
+    No-op while that name is ``binary``, so current virtual-ancestor
+    behavior stays put until the owner sets the dedicated driver name.
+    Only ``merge.anygit*.recursive`` values that are exactly ``binary``
+    are rewritten. Other drivers and other values are left alone.
+    """
+    target = RECURSIVE_DRIVER
+    if target == "binary":
+        return
+    listed = _git_config_regexp(root, r"^merge\.anygit.*\.recursive$")
+    for key, value in listed:
+        if not _is_anygit_recursive_key(key) or value != "binary":
+            continue
+        git(root, ["config", "--local", key, target])
+
+
+def _is_anygit_recursive_key(key: str) -> bool:
+    section, _, name = key.partition(".")
+    middle, dot, variable = name.rpartition(".")
+    return (
+        section == "merge"
+        and dot == "."
+        and middle.startswith("anygit")
+        and variable == "recursive"
+    )
+
+
+def _git_config_regexp(root: Path, pattern: str) -> list[tuple[str, str]]:
+    try:
+        result = subprocess.run(
+            ["git", "config", "--local", "--get-regexp", pattern],
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise GitError("git is not installed") from exc
+    if result.returncode == 1:
+        return []
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        message = "git config --get-regexp failed"
+        if detail:
+            message = f"{message}: {detail}"
+        raise GitError(message)
+    rows: list[tuple[str, str]] = []
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition(" ")
+        if separator and _is_anygit_recursive_key(key):
+            rows.append((key, value))
+    return rows
 
 
 def is_git_repo(path: Path) -> bool:

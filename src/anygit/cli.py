@@ -97,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     merge_parser = sub.add_parser(
         "merge-driver",
-        help="Three-way merge driver for git (%%O %%A %%B %%P)",
+        help="Three-way merge driver for git (%%O %%A %%B %%P %%L)",
         description=(
             "Exit 0 for a verified merge, 1 for conflicts, or 129 on an I/O "
             "or git merge-file error. Errors leave the current file unchanged."
@@ -108,6 +108,12 @@ def build_parser() -> argparse.ArgumentParser:
     merge_parser.add_argument("current", help="Ours (%%A); the merge is written here")
     merge_parser.add_argument("other", help="Theirs (%%B)")
     merge_parser.add_argument("pathname", help="Path name in the repository (%%P)")
+    merge_parser.add_argument(
+        "marker_size",
+        nargs="?",
+        default=None,
+        help="Conflict marker length git substitutes for %%L",
+    )
     merge_parser.set_defaults(handler=_cmd_merge)
 
     adapters_parser = sub.add_parser(
