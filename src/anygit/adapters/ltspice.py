@@ -6,15 +6,16 @@ reference designator. ``SYMATTR Value`` is the ``value`` field. A tolerance
 ``SYMATTR`` (``Tol``, or ``SpiceLine`` carrying ``tol=``) is the
 ``tolerance`` field.
 
-Tier b: only ``parse`` and ``render`` are format-specific. ``diff`` and
-``merge`` use the shared field-level rules on :class:`anygit.adapter.Adapter`.
+Tier b: only ``parse`` and ``serialize`` are format-specific.
+:class:`anygit.adapter.ParseSerializeAdapter` supplies ``render``, ``diff``,
+and ``merge``.
 """
 
 from __future__ import annotations
 
 import re
 
-from anygit.adapter import Adapter, Document
+from anygit.adapter import Document, ParseSerializeAdapter
 
 _BOUNDARIES = frozenset({"SYMBOL", "WIRE", "FLAG", "TEXT"})
 _SYMATTR_RE = re.compile(r"^(SYMATTR\s+)(\S+)(\s*)(.*)$")
@@ -22,7 +23,7 @@ _TOL_ASSIGN_RE = re.compile(r"(?i)(\btol=)([^\s]+)")
 _BARE_TOL_RE = re.compile(r"\d+(?:\.\d+)?%")
 
 
-class LtspiceAdapter(Adapter):
+class LtspiceAdapter(ParseSerializeAdapter):
     id = "ltspice"
     extensions = (".asc",)
 
@@ -37,7 +38,7 @@ class LtspiceAdapter(Adapter):
                 components[inst] = fields
         return Document(format_id=self.id, components=components)
 
-    def render(self, document: Document, original: bytes | None = None) -> bytes:
+    def serialize(self, document: Document, original: bytes | None = None) -> bytes:
         if original is None:
             return _render_fresh(document)
         return _render_preserving(document, original)

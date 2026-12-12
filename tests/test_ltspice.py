@@ -67,6 +67,7 @@ def test_adapter_is_registered() -> None:
     adapter = by_id("ltspice")
     assert adapter is not None
     assert adapter.id == "ltspice"
+    assert adapter.tier == "b"
     assert adapter.extensions == (".asc",)
     assert adapter is ADAPTER
 
