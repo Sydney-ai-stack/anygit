@@ -1,0 +1,196 @@
+"""Anygit command line."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from anygit.adapter import Conflict
+from anygit.diffing import format_changes, format_document
+from anygit.registry import by_id, discover, for_path
+from anygit.repo import init_repository
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Console-script entry point. Exits with the command status."""
+    _configure_stdio()
+    try:
+        code = run(argv)
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except OSError:
+            pass
+        code = 0
+    raise SystemExit(code)
+
+
+def run(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    handler = getattr(args, "handler", None)
+    if handler is None:
+        parser.print_help()
+        return 2
+    return int(handler(args))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="anygit",
+        description="Anygit — git anything.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    init_parser = sub.add_parser(
+        "init",
+        help="Wire git drivers for engineering files in a repository",
+    )
+    init_parser.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="Repository path (default: .)",
+    )
+    init_parser.set_defaults(handler=_cmd_init)
+
+    textconv_parser = sub.add_parser(
+        "textconv",
+        help="Print the normalized text form of a file",
+    )
+    textconv_parser.add_argument("file", help="File to normalize")
+    textconv_parser.set_defaults(handler=_cmd_textconv)
+
+    diff_parser = sub.add_parser(
+        "diff",
+        help="Print semantic changes between two files",
+    )
+    diff_parser.add_argument("file_a")
+    diff_parser.add_argument("file_b")
+    diff_parser.set_defaults(handler=_cmd_diff)
+
+    merge_parser = sub.add_parser(
+        "merge-driver",
+        help="Three-way merge driver for git (%%O %%A %%B %%P)",
+    )
+    merge_parser.add_argument("--format", required=True, help="Adapter id")
+    merge_parser.add_argument("ancestor", help="Merge base (%%O)")
+    merge_parser.add_argument("current", help="Ours (%%A); the merge is written here")
+    merge_parser.add_argument("other", help="Theirs (%%B)")
+    merge_parser.add_argument("pathname", help="Path name in the repository (%%P)")
+    merge_parser.set_defaults(handler=_cmd_merge)
+
+    adapters_parser = sub.add_parser(
+        "adapters",
+        help="Print one adapter id per line",
+    )
+    adapters_parser.set_defaults(handler=_cmd_adapters)
+    return parser
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    return init_repository(Path(args.path))
+
+
+def _cmd_textconv(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    adapter = for_path(path)
+    if adapter is None:
+        _error(f"no adapter for {path.name}")
+        return 2
+    try:
+        document = adapter.parse(path.read_bytes())
+        text = format_document(document)
+    except (OSError, ValueError, UnicodeError) as exc:
+        _error(str(exc))
+        return 2
+    sys.stdout.write(text)
+    return 0
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    path_a = Path(args.file_a)
+    path_b = Path(args.file_b)
+    adapter = for_path(path_a)
+    if adapter is None:
+        _error(f"no adapter for {path_a.name}")
+        return 2
+    try:
+        before = adapter.parse(path_a.read_bytes())
+        after = adapter.parse(path_b.read_bytes())
+        changes = adapter.diff(before, after)
+    except (OSError, ValueError, UnicodeError) as exc:
+        _error(str(exc))
+        return 2
+    text = format_changes(changes)
+    if text:
+        sys.stdout.write(text)
+    return 1 if changes else 0
+
+
+def _cmd_merge(args: argparse.Namespace) -> int:
+    adapter = by_id(args.format)
+    if adapter is None:
+        _error(f"unknown format {args.format}")
+        return 2
+    current = Path(args.current)
+    try:
+        original = current.read_bytes()
+        base = adapter.parse(Path(args.ancestor).read_bytes())
+        ours = adapter.parse(original)
+        theirs = adapter.parse(Path(args.other).read_bytes())
+        result = adapter.merge(base, ours, theirs)
+        rendered = adapter.render(result.document, original=original)
+        current.write_bytes(rendered)
+    except (OSError, ValueError, UnicodeError) as exc:
+        _error(str(exc))
+        return 2
+    if result.conflicts:
+        _write_conflicts(args.pathname, result.conflicts)
+        return 1
+    return 0
+
+
+def _cmd_adapters(_args: argparse.Namespace) -> int:
+    ids = sorted({adapter.id for adapter in discover()})
+    if ids:
+        sys.stdout.write("\n".join(ids) + "\n")
+    return 0
+
+
+def _write_conflicts(pathname: str, conflicts: list[Conflict]) -> None:
+    ordered = sorted(conflicts, key=lambda item: (item.key, item.field))
+    lines = [f"anygit conflict: {pathname}"]
+    lines.extend(_format_conflict(item) for item in ordered)
+    sys.stderr.write("\n".join(lines) + "\n")
+
+
+def _format_conflict(conflict: Conflict) -> str:
+    return (
+        f"{conflict.key} {conflict.field}: "
+        f"base={_quote(conflict.base)} "
+        f"ours={_quote(conflict.ours)} "
+        f"theirs={_quote(conflict.theirs)}"
+    )
+
+
+def _quote(value: str | None) -> str:
+    if value is None:
+        return "None"
+    return "'" + value + "'"
+
+
+def _error(message: str) -> None:
+    print(f"anygit: {message}", file=sys.stderr)
+
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", newline="\n")
+        except (OSError, ValueError):
+            continue
