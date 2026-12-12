@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from anygit.adapter import Document
 from anygit.adapters.kicad_sch import ADAPTER
 
@@ -20,53 +22,60 @@ FOOTPRINT_FILE = FIXTURES / "r12_footprint_0603.kicad_sch"
 
 MARKER = b'(text "marker"'
 WIRE_UUID = b"33333333-3333-3333-3333-333333333333"
-SYMBOL_UUID = b"44444444-4444-4444-4444-444444444444"
+SYMBOL_UUID = "44444444-4444-4444-4444-444444444444"
+DEMO_UUID = "00000000-0000-0000-0000-0000000000dd"
 FOOTPRINT_0805 = "Resistor_SMD:R_0805_2012Metric"
 FOOTPRINT_0603 = "Resistor_SMD:R_0603_1608Metric"
-TEXTCONV_LINE = f"R12 footprint={FOOTPRINT_0805} value=10k\n"
+TEXTCONV_FIELDS = f"footprint={FOOTPRINT_0805} reference=R12 value=10k\n"
 
 
 def test_demo_schematic_normalizes() -> None:
     document = ADAPTER.parse(DEMO.read_bytes())
-    assert document.components["R12"] == {
+    assert document.components[DEMO_UUID] == {
+        "reference": "R12",
         "value": "10k",
         "footprint": FOOTPRINT_0805,
     }
-    assert _textconv(DEMO) == TEXTCONV_LINE
+    assert _textconv(DEMO) == f"{DEMO_UUID} {TEXTCONV_FIELDS}"
 
 
-def test_parse_uses_reference_designator_not_library_symbol() -> None:
+def test_parse_uses_placed_symbol_uuid_not_library_symbol() -> None:
     document = ADAPTER.parse(BASE.read_bytes())
     assert document.format_id == "kicad_sch"
     assert document.components == {
-        "R12": {"value": "10k", "footprint": FOOTPRINT_0805}
+        SYMBOL_UUID: {"reference": "R12", "value": "10k", "footprint": FOOTPRINT_0805}
     }
 
 
 def test_textconv_and_semantic_value_diff() -> None:
     changed = VALUE_4K7.read_bytes()
-    assert _textconv(BASE) == TEXTCONV_LINE
+    assert _textconv(BASE) == f"{SYMBOL_UUID} {TEXTCONV_FIELDS}"
     diff = _run(["anygit", "diff", str(BASE), str(VALUE_4K7)])
     assert diff.returncode == 1
     assert diff.stdout == "R12 value 10k -> 4.7k\n"
-    assert ADAPTER.parse(changed).components["R12"]["value"] == "4.7k"
+    assert ADAPTER.parse(changed).components[SYMBOL_UUID]["value"] == "4.7k"
 
 
-def test_uuid_and_datasheet_edits_are_not_semantic(tmp_path: Path) -> None:
+def test_uuid_replacement_distinguishes_parts_with_same_ref(tmp_path: Path) -> None:
     uuid_only = tmp_path / "uuid.kicad_sch"
     uuid_only.write_bytes(
         BASE.read_bytes().replace(
-            SYMBOL_UUID, b"99999999-9999-9999-9999-999999999999"
+            SYMBOL_UUID.encode(), b"99999999-9999-9999-9999-999999999999"
         )
     )
+    diff = _run(["anygit", "diff", str(BASE), str(uuid_only)])
+    assert diff.returncode == 1
+    assert f"R12 [{SYMBOL_UUID}] value removed 10k" in diff.stdout
+    assert "R12 [99999999-9999-9999-9999-999999999999] value added 10k" in diff.stdout
+
+
+def test_datasheet_edit_is_not_a_field_change(tmp_path: Path) -> None:
     datasheet = tmp_path / "datasheet.kicad_sch"
     datasheet.write_bytes(BASE.read_bytes().replace(b'"~"', b'"https://example.com/r"', 1))
 
-    for path in (uuid_only, datasheet):
-        diff = _run(["anygit", "diff", str(BASE), str(path)])
-        assert diff.returncode == 0
-        assert diff.stdout == ""
-        assert ADAPTER.diff(ADAPTER.parse(BASE.read_bytes()), ADAPTER.parse(path.read_bytes())) == []
+    diff = _run(["anygit", "diff", str(BASE), str(datasheet)])
+    assert diff.returncode == 0
+    assert diff.stdout == ""
 
 
 def test_render_preserves_unrelated_sexpr_and_round_trips() -> None:
@@ -74,12 +83,12 @@ def test_render_preserves_unrelated_sexpr_and_round_trips() -> None:
     document = ADAPTER.parse(original)
     assert ADAPTER.render(document, original=original) == original
 
-    document.components["R12"]["value"] = "4.7k"
-    document.components["R12"]["footprint"] = FOOTPRINT_0603
+    document.components[SYMBOL_UUID]["value"] = "4.7k"
+    document.components[SYMBOL_UUID]["footprint"] = FOOTPRINT_0603
     rendered = ADAPTER.render(document, original=original)
     assert MARKER in rendered
     assert WIRE_UUID in rendered
-    assert SYMBOL_UUID in rendered
+    assert SYMBOL_UUID.encode() in rendered
     assert b'(lib_id "Device:R")' in rendered
     assert ADAPTER.parse(rendered).components == document.components
 
@@ -88,32 +97,36 @@ def test_render_preserves_unrelated_sexpr_and_round_trips() -> None:
     assert fresh.startswith(b"(kicad_sch\n")
 
 
-def test_render_adds_and_drops_components() -> None:
+def test_render_rejects_addition_without_source_block() -> None:
     original = BASE.read_bytes()
     document = ADAPTER.parse(original)
-    document.components["C3"] = {
+    document.components["new-id"] = {
+        "reference": "C3",
         "value": "100n",
         "footprint": "Capacitor_SMD:C_0603_1608Metric",
     }
-    added = ADAPTER.render(document, original=original)
-    assert ADAPTER.parse(added).components == document.components
-    assert MARKER in added
+    with pytest.raises(ValueError, match="source block"):
+        ADAPTER.render(document, original=original)
+    with pytest.raises(ValueError, match="source bytes"):
+        ADAPTER.render(Document("kicad_sch", document.components))
 
-    document.components.pop("R12")
+
+def test_render_drops_only_placed_symbol() -> None:
+    original = BASE.read_bytes()
+    document = ADAPTER.parse(original)
+    document.components.pop(SYMBOL_UUID)
     removed = ADAPTER.render(document, original=original)
     parsed = ADAPTER.parse(removed)
-    assert "R12" not in parsed.components
-    assert parsed.components["C3"]["value"] == "100n"
+    assert parsed.components == {}
+    assert b'(symbol "Device:R"' in removed
     assert MARKER in removed
     assert WIRE_UUID in removed
 
 
 def test_quoted_value_survives_render_without_original() -> None:
-    document = Document(
-        format_id="kicad_sch",
-        components={
-            "R12": {"value": '4.7k "1%"', "footprint": "Resistor_SMD:R_0805\\Metric"}
-        },
+    document = ADAPTER.parse(BASE.read_bytes())
+    document.components[SYMBOL_UUID].update(
+        value='4.7k "1%"', footprint="Resistor_SMD:R_0805\\Metric"
     )
     rendered = ADAPTER.render(document)
     assert ADAPTER.parse(rendered).components == document.components
@@ -127,7 +140,7 @@ def test_clean_merge_takes_value_and_footprint(tmp_path: Path) -> None:
     assert result.stderr == ""
     merged = ADAPTER.parse(current.read_bytes())
     assert merged.components == {
-        "R12": {"value": "4.7k", "footprint": FOOTPRINT_0603}
+        SYMBOL_UUID: {"reference": "R12", "value": "4.7k", "footprint": FOOTPRINT_0603}
     }
     assert MARKER in current.read_bytes()
     assert WIRE_UUID in current.read_bytes()
@@ -141,8 +154,8 @@ def test_value_conflict_keeps_ours_and_reports_stderr(tmp_path: Path) -> None:
     assert "anygit conflict: demo.kicad_sch\n" in result.stderr
     assert "R12 value: base='10k' ours='4.7k' theirs='1k'\n" in result.stderr
     merged = ADAPTER.parse(current.read_bytes())
-    assert merged.components["R12"]["value"] == "4.7k"
-    assert merged.components["R12"]["footprint"] == FOOTPRINT_0805
+    assert merged.components[SYMBOL_UUID]["value"] == "4.7k"
+    assert merged.components[SYMBOL_UUID]["footprint"] == FOOTPRINT_0805
     assert b'"1k"' not in current.read_bytes()
 
 
