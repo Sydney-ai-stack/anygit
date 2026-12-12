@@ -87,7 +87,7 @@ git diff / git merge
 | `anygit init [PATH]` | Detect known files and wire Git for this repository. |
 | `anygit textconv FILE` | Print the normalized text form. The format follows the file extension. |
 | `anygit diff FILE_A FILE_B` | Print semantic change lines. Exit 0 if unchanged, 1 if changed, 2 on usage or parse error. |
-| `anygit merge-driver --format FORMAT ANCESTOR CURRENT OTHER PATHNAME` | Three-way merge. Write the result to `CURRENT`. Exit 0 if clean, 1 if any conflict. |
+| `anygit merge-driver --format FORMAT ANCESTOR CURRENT OTHER PATHNAME` | Three-way merge. Write the result to `CURRENT`. Exit 0 if clean, 1 on a conflict, 129 on an I/O or `git merge-file` error. Exit 129 leaves `CURRENT` unchanged. |
 | `anygit adapters` | Print one adapter id per line. |
 | `anygit new-adapter NAME` | Write a skeleton module, a test, and `tests/fixtures/<name>/`. |
 | `anygit test-adapter NAME` | Run conformance on that adapter's fixtures. Exit non-zero on failure. |
@@ -111,7 +111,7 @@ For each detected adapter and each of its patterns, and only when a matching fil
 demo/amp.asc diff=anygit-ltspice merge=anygit-ltspice
 ```
 
-KiCad uses the extension glob. LTspice does not. An `.asc` file is wired by its own path, and only after a header check: a leading UTF-8 BOM is skipped, then the text must start with `Version 4` or contain `SYMATTR`. `init` never writes a repo-wide `*.asc` pattern. A PGP `KEYS.asc` fails that check and stays untouched. Symlinks and other non-regular files are skipped.
+KiCad uses the extension glob. LTspice does not. An `.asc` file is wired by its own path, and only after a header check. `init` decodes the sheet as UTF-16 when the bytes start with a UTF-16 BOM (`FF FE` or `FE FF`) or look like BOM-less UTF-16 LE, and otherwise as UTF-8, including a UTF-8 BOM. A leading U+FEFF is then skipped. The text must start with `Version 4` or contain `SYMATTR`. `init` never writes a repo-wide `*.asc` pattern. A PGP `KEYS.asc` fails that check and stays untouched. Symlinks and other non-regular files are skipped.
 
 Local config for KiCad, with the same shape for `ltspice`:
 
@@ -151,15 +151,27 @@ Merge is a field-level three-way merge on the union of component keys and field 
 
 - An unchanged field, or a field changed on only one side, takes the changed side.
 - Both sides change a field to the same value: take that value.
-- Both sides change a field to different values: this is a conflict. The rendered file keeps `ours`.
+- Both sides change a field to different values: this is a conflict.
 - A component that exists on only one side is taken.
 - A component deleted on one side and unchanged on the other is deleted.
 - A component deleted on one side and modified on the other is a conflict. The modified component is kept.
 - Identical adds collapse to one copy.
 
-The component key is the reference designator, the name an engineer uses for the part. It is not a tool UUID. UUID-only edits in a KiCad schematic produce no semantic change.
+LTspice uses the instance name (`SYMATTR InstName`) as the component key. KiCad uses the symbol `uuid`. The reference designator is a field (`reference`), and diff lines show that designator when it names one symbol, or `R12 [<uuid>]` when two identities share it. A symbol with no uuid uses the key `ref:<Reference>`, and only when that reference appears once. A uuid edit changes identity. UUID-only edits are not ignored.
 
-On conflict the driver still writes `CURRENT`, with `ours` kept for conflicted fields, and prints stderr lines, one per conflict, sorted:
+On conflict the driver writes `CURRENT` with diff3 markers from `git merge-file --diff3`:
+
+```text
+<<<<<<< ours
+...
+||||||| base
+...
+=======
+...
+>>>>>>> theirs
+```
+
+The conflicted file does not keep only the `ours` side. Stderr still lists one line per semantic conflict, sorted. A file that contains a NUL byte is treated as binary. UTF-16 text contains NUL bytes, so a UTF-16 conflict keeps `ours`, writes no markers, and exits 1. An I/O error or a `git merge-file` failure exits 129 and leaves `CURRENT` unchanged.
 
 ```text
 anygit conflict: {pathname}
@@ -178,7 +190,7 @@ Git calls the driver for a path when both sides changed that file relative to th
 
 `.gitattributes` can name `merge=anygit-<id>` before the driver command exists. A fresh clone has the attribute file and does not have the local config until `anygit init`. Until then Git uses its built-in line merge for that path.
 
-On a conflict the driver exits 1, Git marks the path conflicted, and the working-tree file keeps `ours` for the conflicted fields. Phase 1 installs no clean or smudge filter. The blob that is committed is the file that gets staged after the merge.
+On a conflict the driver exits 1 and Git marks the path conflicted. The working-tree file contains the diff3 markers, except for a binary or UTF-16 file, which keeps `ours`. Phase 1 installs no clean or smudge filter. The blob that is committed is the file that gets staged after the merge. Exit 129 is a driver failure, not a conflict, and it does not replace `CURRENT`.
 
 ### Phase 1 format behavior
 
@@ -188,7 +200,7 @@ Three shared scenarios define the adapter bar:
 2. **Clean three-way.** Base `R12` value is `10k`, and footprint or tolerance is unchanged. Ours sets value to `4.7k`. Theirs changes the other field: `footprint` for KiCad, or `tolerance` for LTspice from `1%` to `5%`. The merge contains both updates and zero conflicts.
 3. **Real conflict.** Ours sets value to `4.7k`, theirs sets value to `1k`, from the same base. There is one conflict on `R12 value`. Stderr contains `base='10k' ours='4.7k' theirs='1k'`.
 
-**KiCad (`.kicad_sch`).** An s-expression schematic. `parse` reads each `symbol` and its `property` entries `Reference`, `Value`, and `Footprint`. `Reference` is the key. Diff fields are `value` and `footprint`. `render` returns a schematic that `parse` can read again. When `original` bytes are provided, unrelated s-expression content is preserved.
+**KiCad (`.kicad_sch`).** An s-expression schematic. `parse` reads each `symbol`. The component key is the symbol `uuid`. `property` entries `Reference`, `Value`, and `Footprint` become fields `reference`, `value`, and `footprint`. `render` returns a schematic that `parse` can read again. When `original` bytes are provided, unrelated s-expression content is preserved. Changing only the uuid is a different symbol, not a no-op.
 
 **LTspice (`.asc`).** A text sheet. A component is a `SYMBOL` line plus the following `SYMATTR` lines until the next `SYMBOL`, `WIRE`, `FLAG`, or `TEXT`. `SYMATTR InstName` is the key. `SYMATTR Value` is field `value`. A tolerance `SYMATTR` (`SpiceLine` or `Tol`) is field `tolerance`. `render` emits Version 4 text that `parse` accepts.
 
@@ -217,7 +229,8 @@ class Conflict:
 @dataclass
 class Document:
     format_id: str
-    # key -> field -> value. key is the engineer's name (reference designator).
+    # key -> field -> value. KiCad's key is the symbol uuid.
+    # LTspice's key is the instance name.
     components: dict[str, dict[str, str]]
 
 @dataclass
@@ -245,7 +258,7 @@ The `Adapter` class above keeps working. It is tier c. Phase 1 adds two thinner 
 
 ### Tier a: declarative
 
-A small TOML spec names the files and the fields. Built-in generic engines perform diff, merge, and conflict reporting. Preferred encoding is TOML, read with the standard-library `tomllib`, so the core does not take a YAML dependency when the stdlib is enough. A YAML spec is acceptable only when the author already has one and a tiny parser is enough. Do not add a heavy dependency for this tier.
+A small TOML spec names the files and the fields. The built-in engine parses them for semantic diff. It does not write a changed document back into an existing file. Preferred encoding is TOML, read with the standard-library `tomllib`, so the core does not take a YAML dependency when the stdlib is enough. A YAML spec is acceptable only when the author already has one and a tiny parser is enough. Do not add a heavy dependency for this tier.
 
 Fields:
 
@@ -269,7 +282,7 @@ highlight = ["value"]
 
 Phase 1 ships one tiny example under `examples/declarative/` and a spec the registry loads. That example demonstrates the engine. It is not a claim that a further engineering format is implemented.
 
-The generic engine parses the container into a `Document`, writes highlighted fields back, and then uses the core diff, merge, conflict text, textconv, and merge driver.
+The generic engine parses the container into a `Document` for diff and textconv. `render` with no original bytes can create a new file. `render` with original bytes returns those bytes only when the components are unchanged. A different document raises an error: declarative adapters are diff-only for existing files. The merge driver does not use this render to update an existing file. It falls back to a text merge, or keeps `ours` when the file contains a NUL byte.
 
 ### Tier b: minimal code
 
@@ -310,12 +323,22 @@ Authors who need a custom merge replace the skeleton with a tier-c `Adapter` (`r
 anygit test-adapter <name>
 ```
 
-Runs conformance on `tests/fixtures/<name>/`:
+Runs conformance on `tests/fixtures/<name>/`. Each fixture is one file whose stem is:
+
+| Stem | Contents |
+| --- | --- |
+| `base` | Component `R12`, value `10k`. |
+| `ours` | `R12` value `4.7k`. Other highlight fields unchanged. |
+| `theirs` | `R12` value still `10k`. One other field changed. |
+| `conflict_ours` | `R12` value `4.7k`. |
+| `conflict_theirs` | `R12` value `1k`. |
+
+The extension may vary. Two files with the same stem are an error. The checks are:
 
 1. Lossless round-trip: `parse` of the `serialize` or `render` output equals the parsed `Document`.
-2. Diff correctness against the shared semantic-diff case.
+2. Diff correctness: `R12 value 10k -> 4.7k`.
 3. Clean three-way merge.
-4. Conflict detection.
+4. Conflict detection: `R12 value` with `base='10k' ours='4.7k' theirs='1k'`.
 
 The process exits non-zero if any check fails.
 
@@ -334,7 +357,7 @@ git config --local anygit.adapter.<id>.extensions ".widget .other"
 
 Anygit writes one UTF-8 JSON object to the executable's stdin and reads one UTF-8 JSON object from stdout. Requests use `"version": 1`.
 
-`parse` and `render` are required. `diff` and `merge` are optional: respond with `{"ok": false, "error": "unsupported"}` and Anygit uses the built-in field-level diff and merge on the parsed documents. A failure is `{"version": 1, "ok": false, "error": "<message>"}`.
+`parse` and `render` are required. `diff` and `merge` are optional. An unsupported optional operation still exits 0 and responds with `{"version": 1, "ok": false, "error": "unsupported"}`. Anygit then uses the built-in field-level diff and merge on the parsed documents. A failure is `{"version": 1, "ok": false, "error": "<message>"}`.
 
 `before`, `after`, `base`, `ours`, and `theirs` use the same document object as `parse`. Null field values on changes and conflicts are JSON `null`. `original_b64` is sent only when the caller has original bytes.
 
@@ -384,10 +407,10 @@ Each change object must include `key`, `field`, `before`, and `after`. Each conf
 {"version": 1, "ok": true, "changes": [{"key": "R12", "field": "value", "before": "10k", "after": "4.7k"}]}
 ```
 
-`merge` (optional). `base`, `ours`, and `theirs` are document objects:
+`merge` (optional). `base`, `ours`, and `theirs` are document objects, the same shape as `parse`:
 
 ```json
-{"version": 1, "op": "merge", "base": {}, "ours": {}, "theirs": {}}
+{"version": 1, "op": "merge", "base": {"format_id": "<id>", "components": {"R12": {"value": "10k"}}}, "ours": {"format_id": "<id>", "components": {"R12": {"value": "4.7k"}}}, "theirs": {"format_id": "<id>", "components": {"R12": {"value": "1k"}}}}
 ```
 
 ```json
@@ -420,7 +443,7 @@ Pick the thinnest tier that can express the format.
 
 Then:
 
-1. Use the reference designator as the component key.
+1. For LTspice, use the instance name as the component key. For KiCad, use the symbol uuid. Do not drop a uuid-only edit.
 2. Add small synthetic fixtures (LF, no company data, no personal data, no secrets) and record each file's source and license in `tests/fixtures/PROVENANCE.md`. See [LEGAL.md](../LEGAL.md).
 3. Run `anygit test-adapter <name>`. Cover the three shared scenarios above. A test Git repository sets `user.name` to `Anygit CI` and `user.email` to `anygit-ci@example.com` with `git config --local` inside that repository only.
 4. Open a pull request under the Apache License 2.0 with a Developer Certificate of Origin sign-off (`git commit -s`).

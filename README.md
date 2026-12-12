@@ -2,7 +2,7 @@
 
 **Anygit — git anything.**
 
-Anygit gives Git a semantic view of engineering files. `git diff` and `git merge` follow reference designators and fields (a resistor value, a footprint, a tolerance), and the bytes you commit stay in the format your tools already write.
+Anygit gives Git a semantic view of engineering files. `git diff` and `git merge` follow component identity and fields (a resistor value, a footprint, a tolerance), and the bytes you commit stay in the format your tools already write. KiCad identifies a symbol by its `uuid`. LTspice identifies a symbol by its instance name.
 
 Phase 1 implements two open text formats:
 
@@ -43,7 +43,7 @@ git merge
 
 `git merge` in this clone runs the merge driver after `anygit init`. GitHub's merge button never does. A merge on GitHub's servers does not run custom merge drivers. Merge locally, then push.
 
-`anygit init` wires each LTspice sheet by its own path. The file counts when, after a leading UTF-8 BOM, it starts with `Version 4` or contains `SYMATTR`. There is no `*.asc` pattern. A PGP `KEYS.asc` stays untouched.
+`anygit init` wires each LTspice sheet by its own path. The sheet is decoded as UTF-16 when it has a UTF-16 BOM or looks like UTF-16 LE, and otherwise as UTF-8, including a UTF-8 BOM. It counts when the text starts with `Version 4` or contains `SYMATTR`. There is no `*.asc` pattern. A PGP `KEYS.asc` stays untouched.
 
 ## What stays in your hands
 
@@ -63,7 +63,7 @@ anygit new-adapter NAME
 anygit test-adapter NAME
 ```
 
-`anygit diff` exits 0 when nothing changed, 1 when there are semantic changes, and 2 on a usage or parse error. `anygit merge-driver` writes the merged file to `CURRENT`. It exits 0 on a clean merge and 1 when it reports conflicts. Conflicted fields keep the `ours` side in the file. `anygit new-adapter` writes a skeleton, a test, and fixtures. `anygit test-adapter` runs conformance and exits non-zero on failure.
+`anygit diff` exits 0 when nothing changed, 1 when there are semantic changes, and 2 on a usage or parse error. `anygit merge-driver` writes the merged file to `CURRENT`. It exits 0 on a clean merge, 1 on a conflict, and 129 on an I/O or `git merge-file` error. Exit 129 leaves the current file unchanged. A text conflict is written with diff3 markers (`<<<<<<< ours`, `||||||| base`, `=======`, `>>>>>>> theirs`). The file does not keep only the `ours` side. A binary file, including UTF-16 text that contains NUL bytes, keeps `ours` and has no markers. `anygit new-adapter` writes a skeleton, a test, and fixtures. `anygit test-adapter` runs conformance and exits non-zero on failure.
 
 Details, the adapter tiers, and the roadmap are in [docs/DESIGN.md](docs/DESIGN.md). Adding a format is described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -83,7 +83,7 @@ Apache License 2.0. See [LICENSE](LICENSE).
 
 **Anygit — 给任何文件用上 git。**
 
-Anygit 让 Git 按工程语义理解文件。`git diff` 和 `git merge` 跟着参考标号和字段走（阻值、封装、容差），提交进仓库的字节仍是你的工具原本写出的格式。
+Anygit 让 Git 按工程语义理解文件。`git diff` 和 `git merge` 跟着元件身份和字段走（阻值、封装、容差），提交进仓库的字节仍是你的工具原本写出的格式。KiCad 用符号的 `uuid` 识别元件。LTspice 用实例名识别元件。
 
 第一阶段实现两种开放文本格式：
 
@@ -124,7 +124,7 @@ git merge
 
 在已经运行过 `anygit init` 的克隆里，`git merge` 会调用合并驱动。GitHub 的合并按钮不会。GitHub 服务器上的合并不运行自定义合并驱动。请在本地合并，再推送。
 
-`anygit init` 按路径接入每一份 LTspice 图纸。跳过开头的 UTF-8 BOM 之后，文件以 `Version 4` 开头或包含 `SYMATTR` 才算数。不会写入 `*.asc` 通配。PGP 的 `KEYS.asc` 保持不动。
+`anygit init` 按路径接入每一份 LTspice 图纸。带 UTF-16 BOM 或看起来像 UTF-16 LE 的文件按 UTF-16 解码，其余按 UTF-8 解码（含 UTF-8 BOM）。文本以 `Version 4` 开头或包含 `SYMATTR` 才算数。不会写入 `*.asc` 通配。PGP 的 `KEYS.asc` 保持不动。
 
 ### 仍由你掌握的部分
 
@@ -144,7 +144,7 @@ anygit new-adapter NAME
 anygit test-adapter NAME
 ```
 
-`anygit diff` 在没有变化时退出码为 0，有语义变化时为 1，用法或解析错误时为 2。`anygit merge-driver` 把合并结果写入 `CURRENT`。干净合并退出码为 0，报告冲突时为 1。发生冲突的字段在文件中保留 `ours` 一侧。`anygit new-adapter` 会写入骨架、测试和夹具。`anygit test-adapter` 运行一致性检查，失败时以非零状态退出。
+`anygit diff` 在没有变化时退出码为 0，有语义变化时为 1，用法或解析错误时为 2。`anygit merge-driver` 把合并结果写入 `CURRENT`。干净合并退出码为 0，有冲突时为 1，I/O 或 `git merge-file` 错误时为 129。退出码 129 不会改当前文件。文本冲突写成 diff3 标记（`<<<<<<< ours`、`||||||| base`、`=======`、`>>>>>>> theirs`）。文件不会只留下 `ours` 一侧。二进制文件，以及含 NUL 字节的 UTF-16 文本，保留 `ours`，并且没有标记。`anygit new-adapter` 会写入骨架、测试和夹具。`anygit test-adapter` 运行一致性检查，失败时以非零状态退出。
 
 适配器分层与路线图见 [docs/DESIGN.md](docs/DESIGN.md)。新增格式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

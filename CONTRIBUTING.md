@@ -37,8 +37,8 @@ Pick the thinnest tier in [docs/DESIGN.md](docs/DESIGN.md#adapter-tiers).
 
 Then:
 
-1. Use the reference designator, the engineer's name for the part, as the component key. UUID-only changes are ignored.
-2. Add fixtures and tests. Run `anygit test-adapter <name>`. Fixtures are LF, small, and synthetic. Cover a semantic value change (`R12 value 10k -> 4.7k`), a clean three-way merge, and a real conflict whose stderr contains `base='10k' ours='4.7k' theirs='1k'`.
+1. For LTspice, use the instance name as the component key. For KiCad, use the symbol uuid. A uuid-only edit is a real change.
+2. Add fixtures under `tests/fixtures/<name>/`, one file per stem: `base` (`R12` value `10k`), `ours` (`R12` value `4.7k`), `theirs` (`R12` value `10k` and one other field changed), `conflict_ours` (`R12` value `4.7k`), and `conflict_theirs` (`R12` value `1k`). Run `anygit test-adapter <name>`. Fixtures are LF, small, and synthetic. The checks expect `R12 value 10k -> 4.7k` and a conflict whose stderr contains `base='10k' ours='4.7k' theirs='1k'`.
 3. Open a pull request signed off with `git commit -s`. Describe the format, how to try `anygit diff` and `anygit merge-driver`, and that the change includes no secrets.
 
 ## Fixture provenance
