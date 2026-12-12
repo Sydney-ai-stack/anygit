@@ -54,11 +54,19 @@ anygit textconv FILE
 anygit diff FILE_A FILE_B
 anygit merge-driver --format FORMAT ANCESTOR CURRENT OTHER PATHNAME
 anygit adapters
+anygit new-adapter NAME
+anygit test-adapter NAME
 ```
 
-`anygit diff` exits 0 when nothing changed, 1 when there are semantic changes, and 2 on a usage or parse error. `anygit merge-driver` writes the merged file to `CURRENT`. It exits 0 on a clean merge and 1 when it reports conflicts. Conflicted fields keep the `ours` side in the file.
+`anygit diff` exits 0 when nothing changed, 1 when there are semantic changes, and 2 on a usage or parse error. `anygit merge-driver` writes the merged file to `CURRENT`. It exits 0 on a clean merge and 1 when it reports conflicts. Conflicted fields keep the `ours` side in the file. `anygit new-adapter` writes a skeleton, a test, and fixtures. `anygit test-adapter` runs conformance and exits non-zero on failure.
 
-Details, the adapter interface, and the roadmap are in [docs/DESIGN.md](docs/DESIGN.md). Adding a format is described in [CONTRIBUTING.md](CONTRIBUTING.md).
+Details, the adapter tiers, and the roadmap are in [docs/DESIGN.md](docs/DESIGN.md). Adding a format is described in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Legal
+
+Binding project rules are in [LEGAL.md](LEGAL.md). That page is not legal advice.
+
+Product names are descriptive only, as in "supports KiCad files". Anygit does not ship vendor logos. Anygit is not affiliated with, endorsed by, or sponsored by the owners of KiCad, LTspice, or any other product named in this repository.
 
 ## License
 
@@ -122,11 +130,17 @@ anygit textconv FILE
 anygit diff FILE_A FILE_B
 anygit merge-driver --format FORMAT ANCESTOR CURRENT OTHER PATHNAME
 anygit adapters
+anygit new-adapter NAME
+anygit test-adapter NAME
 ```
 
-`anygit diff` 在没有变化时退出码为 0，有语义变化时为 1，用法或解析错误时为 2。`anygit merge-driver` 把合并结果写入 `CURRENT`。干净合并退出码为 0，报告冲突时为 1。发生冲突的字段在文件中保留 `ours` 一侧。
+`anygit diff` 在没有变化时退出码为 0，有语义变化时为 1，用法或解析错误时为 2。`anygit merge-driver` 把合并结果写入 `CURRENT`。干净合并退出码为 0，报告冲突时为 1。发生冲突的字段在文件中保留 `ours` 一侧。`anygit new-adapter` 会写入骨架、测试和夹具。`anygit test-adapter` 运行一致性检查，失败时以非零状态退出。
 
-适配器接口与路线图见 [docs/DESIGN.md](docs/DESIGN.md)。新增格式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+适配器分层与路线图见 [docs/DESIGN.md](docs/DESIGN.md)。新增格式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+### 法律说明
+
+具有约束力的规则见 [LEGAL.md](LEGAL.md)（英文）。该文件不是法律意见。产品名称只用来描述文件格式。Anygit 与这些名称的权利人没有附属、认可或赞助关系。
 
 ### 许可证
 

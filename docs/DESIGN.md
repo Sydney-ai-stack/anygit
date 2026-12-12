@@ -2,9 +2,9 @@
 
 **Anygit — git anything.**
 
-This is the phase 1 design: principles, architecture, the adapter interface, how to add a format, and the roadmap. The tray companion and the visual diff viewer are specified here so later work uses the same adapters. They are not phase 1 code.
+This is the phase 1 design: principles, architecture, the adapter interface, three adapter tiers, how to add a format, binding legal rules, and the roadmap. The tray companion, the visual diff viewer, a community adapter index, and AI-assisted adapter drafting are specified here so later work uses the same adapters. They are not phase 1 code.
 
-Phase 1 implements KiCad schematic (`.kicad_sch`) and LTspice (`.asc`).
+Phase 1 implements KiCad schematic (`.kicad_sch`) and LTspice (`.asc`). The tiers below are how further formats plug in. They are not extra formats.
 
 ## Principles
 
@@ -88,6 +88,8 @@ git diff / git merge
 | `anygit diff FILE_A FILE_B` | Print semantic change lines. Exit 0 if unchanged, 1 if changed, 2 on usage or parse error. |
 | `anygit merge-driver --format FORMAT ANCESTOR CURRENT OTHER PATHNAME` | Three-way merge. Write the result to `CURRENT`. Exit 0 if clean, 1 if any conflict. |
 | `anygit adapters` | Print one adapter id per line. |
+| `anygit new-adapter NAME` | Write a skeleton module, a test, and `tests/fixtures/<name>/`. |
+| `anygit test-adapter NAME` | Run conformance on that adapter's fixtures. Exit non-zero on failure. |
 
 Git appends the path to the textconv command, so the configured command is `anygit textconv`. The merge-driver argument order is Git's `%O %A %B %P` after `--format`.
 
@@ -97,7 +99,7 @@ Git appends the path to the textconv command, so the configured command is `anyg
 
 `src/anygit/adapters/_template.py` is the copy source for a new adapter. The leading underscore keeps it out of discovery, so the template does not register itself.
 
-New adapters leave `src/anygit/adapters/__init__.py` unchanged. Discovery is automatic.
+New in-tree adapters leave `src/anygit/adapters/__init__.py` unchanged. Package scan stays. The registry also loads the entry-point group `anygit.adapters`, declarative specs, and external commands configured by path. Those sources are specified under [Adapter tiers](#adapter-tiers). A duplicate adapter id is reported. A later source does not silently replace an id already registered.
 
 ### What `anygit init` writes
 
@@ -223,16 +225,175 @@ class Adapter:
 
 The CLI owns presentation: `format_changes`, the textconv line layout, and the conflict lines on stderr. Adapters stay on the document model.
 
+## Adapter tiers
+
+The `Adapter` class above keeps working. It is tier c. Phase 1 adds two thinner tiers in front of the same `Document`, diff lines, textconv layout, and merge driver. KiCad schematic and LTspice remain the engineering formats this phase implements. One of them may be tier b. The other may stay tier c.
+
+### Tier a: declarative
+
+A small TOML spec names the files and the fields. Built-in generic engines perform diff, merge, and conflict reporting. Preferred encoding is TOML, read with the standard-library `tomllib`, so the core does not take a YAML dependency when the stdlib is enough. A YAML spec is acceptable only when the author already has one and a tiny parser is enough. Do not add a heavy dependency for this tier.
+
+Fields:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Adapter id. |
+| `globs` | Patterns `init` matches, such as `*.demo.xml`. |
+| `container` | One of `xml`, `json`, `zip-xml`, `ini`. |
+| `entity` | The node, element, object, or section that is one component. |
+| `identity` | The field that becomes the `Document` key (the reference designator). |
+| `highlight` | Fields copied onto the component and shown in diff and textconv. |
+
+```toml
+id = "demo_xml"
+globs = ["*.demo.xml"]
+container = "xml"
+entity = "part"
+identity = "ref"
+highlight = ["value"]
+```
+
+Phase 1 ships one tiny example under `examples/declarative/` and a spec the registry loads. That example demonstrates the engine. It is not a claim that a further engineering format is implemented.
+
+The generic engine parses the container into a `Document`, writes highlighted fields back, and then uses the core diff, merge, conflict text, textconv, and merge driver.
+
+### Tier b: minimal code
+
+Implement only `parse` and `serialize` to a `Document`. Core supplies diff, merge, conflict reporting, textconv, and the merge driver.
+
+```python
+class MiniAdapter:
+    id: str
+    extensions: tuple[str, ...]
+
+    def parse(self, data: bytes) -> Document: ...
+    def serialize(self, document: Document, original: bytes | None = None) -> bytes: ...
+```
+
+`serialize` is the same direction as tier c `render`: `Document` in, file bytes out. `original` is the surrounding file when the author can splice fields into syntax they do not model.
+
+### Tier c: custom
+
+A full `Adapter` with its own semantic rules and its own `diff` and `merge`. The class in [Adapter interface](#adapter-interface) is this tier. Use it when field-level three-way merge is not the right strategy for the format.
+
+### `anygit new-adapter`
+
+```text
+anygit new-adapter <name>
+```
+
+The name is a public module name and must not start with `_`. The command writes:
+
+- `src/anygit/adapters/<name>.py` — a tier-b skeleton (`id`, `extensions`, `parse`, `serialize`, module-level `ADAPTER`)
+- `tests/test_<name>.py`
+- `tests/fixtures/<name>/`
+
+Authors who need a custom merge replace the skeleton with a tier-c `Adapter` (`render`, `diff`, `merge`) or start from `src/anygit/adapters/_template.py`. The skeleton does not register the template, and it does not edit `src/anygit/adapters/__init__.py`.
+
+### `anygit test-adapter`
+
+```text
+anygit test-adapter <name>
+```
+
+Runs conformance on `tests/fixtures/<name>/`:
+
+1. Lossless round-trip: `parse` of the `serialize` or `render` output equals the parsed `Document`.
+2. Diff correctness against the shared semantic-diff case.
+3. Clean three-way merge.
+4. Conflict detection.
+
+The process exits non-zero if any check fails.
+
+## External JSON protocol
+
+An external adapter is a separate executable. The registry discovers it by a command path in repository-local Git config, never `--global`:
+
+```text
+git config --local anygit.external.<id>.command "/path/to/executable"
+git config --local anygit.external.<id>.extensions ".foo"
+```
+
+`<id>` is the adapter id. `extensions` is the list `init` uses when a matching file is present. The executable is not a vendor SDK and is not vendored into this repository.
+
+Core implements the protocol. This section is the message contract.
+
+Each invocation reads one JSON object from stdin and writes one JSON object to stdout. Encoding is UTF-8. Stdout is the object plus a trailing newline and nothing else. Diagnostics go to stderr. File bytes are standard base64 (no line breaks inside the string). Missing text values are JSON `null`.
+
+Every message includes `"version": 1`.
+
+Required operations are `parse` and `render`. Optional operations are `diff` and `merge`. If an optional operation is not implemented, stdout is `{"version": 1, "unsupported": "<op>"}` and the process exits 0. Core then uses the tier-b engines on the `Document`. A real failure writes `{"version": 1, "error": "<message>"}` and exits non-zero.
+
+`parse` request and response:
+
+```json
+{"version": 1, "op": "parse", "data": "<base64>"}
+```
+
+```json
+{"version": 1, "document": {"format_id": "example", "components": {"R12": {"value": "10k"}}}}
+```
+
+`render` request and response. `original` is base64, or `null` when there is no surrounding file:
+
+```json
+{"version": 1, "op": "render", "document": {"format_id": "example", "components": {"R12": {"value": "10k"}}}, "original": null}
+```
+
+```json
+{"version": 1, "data": "<base64>"}
+```
+
+`diff` request and response. `before` and `after` are documents. Each change uses `null` when that side has no value:
+
+```json
+{"version": 1, "op": "diff", "before": {"format_id": "example", "components": {"R12": {"value": "10k"}}}, "after": {"format_id": "example", "components": {"R12": {"value": "4.7k"}}}}
+```
+
+```json
+{"version": 1, "changes": [{"key": "R12", "field": "value", "before": "10k", "after": "4.7k"}]}
+```
+
+`merge` request and response:
+
+```json
+{"version": 1, "op": "merge", "base": {"format_id": "example", "components": {"R12": {"value": "10k"}}}, "ours": {"format_id": "example", "components": {"R12": {"value": "4.7k"}}}, "theirs": {"format_id": "example", "components": {"R12": {"value": "1k"}}}}
+```
+
+```json
+{"version": 1, "document": {"format_id": "example", "components": {}}, "conflicts": [{"key": "R12", "field": "value", "base": "10k", "ours": "4.7k", "theirs": "1k"}]}
+```
+
+Document keys match `Document`, `FieldChange`, and `Conflict` in `anygit.adapter`.
+
+## Entry points
+
+A third-party package registers an adapter without editing core by publishing the entry-point group `anygit.adapters`:
+
+```toml
+[project.entry-points."anygit.adapters"]
+example = "example_adapter:ADAPTER"
+```
+
+`pip install anygit-<name>` is the expected distribution name. The loaded object is a tier-c `Adapter` or a tier-b object with `parse` and `serialize`. Package-scan discovery of in-tree `anygit.adapters` modules stays in place beside entry points.
+
 ## How to add an adapter
 
-1. Copy `src/anygit/adapters/_template.py` to a public module under `src/anygit/adapters/`. The file name must not start with `_`.
-2. Set `id` and `extensions`. Implement `parse`, `render`, `diff`, and `merge`.
-3. Bind the instance to a module-level name `ADAPTER`.
-4. Use the reference designator as the component key.
-5. Add small synthetic fixtures (LF, no company data, no personal data, no secrets) and tests for the three shared scenarios above. A test Git repository sets `user.name` to `Anygit CI` and `user.email` to `anygit-ci@example.com` with `git config --local` inside that repository only.
-6. Open a pull request under the Apache License 2.0.
+Pick the thinnest tier that can express the format.
 
-`anygit.registry` imports the new module on its own. Do not edit `src/anygit/adapters/__init__.py`. The short checklist for a domain engineer is [CONTRIBUTING.md](../CONTRIBUTING.md).
+1. Tier a: add a TOML spec (see [Tier a](#tier-a-declarative)) when the file is `xml`, `json`, `zip-xml`, or `ini` and field-level merge is enough.
+2. Tier b: `anygit new-adapter <name>`, then implement `parse` and `serialize`.
+3. Tier c: copy `src/anygit/adapters/_template.py` to a public module under `src/anygit/adapters/`. The file name must not start with `_`. Implement `parse`, `render`, `diff`, and `merge`, and export `ADAPTER`.
+4. Out of tree: an entry point in group `anygit.adapters`, or an external executable that speaks the JSON protocol.
+
+Then:
+
+1. Use the reference designator as the component key.
+2. Add small synthetic fixtures (LF, no company data, no personal data, no secrets) and record each file's source and license in `tests/fixtures/PROVENANCE.md`. See [LEGAL.md](../LEGAL.md).
+3. Run `anygit test-adapter <name>`. Cover the three shared scenarios above. A test Git repository sets `user.name` to `Anygit CI` and `user.email` to `anygit-ci@example.com` with `git config --local` inside that repository only.
+4. Open a pull request under the Apache License 2.0 with a Developer Certificate of Origin sign-off (`git commit -s`).
+
+Do not edit `src/anygit/adapters/__init__.py`. Do not vendor a vendor SDK, DLL, header, or proprietary library. The short checklist for a domain engineer is [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Roadmap
 
@@ -257,11 +418,11 @@ The phase 2 list: Altium, Cadence, AutoCAD, SolidWorks, Revit, ANSYS, Abaqus, EP
 
 ### Later companions
 
-The tray and the viewer are design only. They are not phase 1 code. Both call `anygit.registry` and the same `Adapter` instances. Neither one grows a second parser.
+The tray, the viewer, the community adapter index, and AI-assisted adapter drafting are design only. They are not phase 1 code. The tray and the viewer call `anygit.registry` and the same adapter tiers. Neither one grows a second parser.
 
 #### Tray companion
 
-A small local process watches the working tree for saves of extensions the registry already knows. On save it snapshots the repository the user already has: it stages those paths and creates a commit. The commit message can include a one-line summary from `Adapter.diff` against `HEAD`.
+A small local process watches the working tree for saves of extensions the registry already knows. On save it snapshots the repository the user already has: it stages those paths and creates a commit. The commit message can include a one-line summary from the diff against `HEAD`: the adapter's own `diff` on tier c, otherwise the core diff of the two parsed documents.
 
 The watch uses filesystem notifications and Git. The tray does not inject code into KiCad, LTspice, or any other tool, and it does not require a vendor plugin. Its Git config stays repository-local. It is optional. Phase 1 remains `anygit init` and ordinary `git` commands.
 
@@ -272,6 +433,26 @@ The snapshot commit stores the tool's original bytes, the same rule as phase 1's
 A local viewer takes two blobs — the working tree against `HEAD`, or any two revisions — and calls `Adapter.parse` on each, then `Adapter.diff`. It shows each `FieldChange`: reference designator, field name, before, and after. For a format with a stable layout (KiCad symbols, LTspice `SYMBOL` blocks) it can mark the changed component in a side-by-side view of that semantic model.
 
 The viewer is a read-only surface on the adapter API. `git diff` textconv remains the terminal path. The viewer does not write the schematic as part of this design.
+
+### Community adapter index
+
+A later public catalog of third-party `anygit-<name>` packages and external commands, so a reader can find a format without reading source. Phase 1 discovery stays entry points, the in-tree package scan, declarative specs, and a configured command path. The index is not a runtime dependency and is not built in this phase.
+
+### AI-assisted adapter drafting
+
+A later helper that proposes a declarative TOML spec, or a tier-b `parse` / `serialize` skeleton, from a sample file the user supplies and the fields they name. It is not built in this phase. A draft is an ordinary contribution: it still has to be original work, carry fixture provenance, and follow the format-priority rules below. Drafting is not a path around the rule against reverse engineering undocumented proprietary binaries.
+
+## Binding legal rules
+
+These rules bind the project. [LEGAL.md](../LEGAL.md) states them again for readers and states that they are not legal advice. Maintainers should seek counsel before commercialization.
+
+1. Anygit never modifies, patches, decompiles, or circumvents commercial software or its license checks. It only reads and writes the user's own files.
+2. Format priority is published specs and open standards (IFC, STEP, DXF, PLCopen XML, KiCad and LTspice text) and vendors' official public APIs or exports. Core does not reverse engineer undocumented proprietary binaries. Closed formats go through official APIs using the user's own installed software.
+3. The project never vendors or redistributes vendor SDKs, DLLs, headers, or proprietary libraries.
+4. Fixtures are files we generate, or files whose license explicitly allows redistribution. Every fixture's provenance (source and license) is recorded in `tests/fixtures/PROVENANCE.md`. Every file under `tests/fixtures/` except `PROVENANCE.md` is named in that file. Adapter authors add their rows when they add fixtures.
+5. Trademarks are used only descriptively, as in "supports KiCad files". The project ships no vendor logos. The non-affiliation and trademark disclaimer is in [LEGAL.md](../LEGAL.md) and [README.md](../README.md).
+6. Contributions use a Developer Certificate of Origin sign-off (`git commit -s`). Contributions must be original work. They must not include employer confidential information or knowledge obtained in violation of a software license or an end-user license agreement.
+7. [LEGAL.md](../LEGAL.md) states that this is not legal advice and that maintainers should seek counsel before commercialization.
 
 ## License
 

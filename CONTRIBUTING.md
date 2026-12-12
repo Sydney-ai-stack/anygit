@@ -2,19 +2,56 @@
 
 **Anygit — git anything.**
 
-Contributions are under the Apache License 2.0, the same license as this repository. See [LICENSE](LICENSE). There is no contributor license agreement.
+Contributions are under the Apache License 2.0, the same license as this repository. See [LICENSE](LICENSE). There is no contributor license agreement. Binding legal rules, including the statement that they are not legal advice, are in [LEGAL.md](LEGAL.md).
 
 The design is [docs/DESIGN.md](docs/DESIGN.md). Phase 1 implements KiCad schematic (`.kicad_sch`) and LTspice (`.asc`).
 
+## Sign-off
+
+Every commit uses a Developer Certificate of Origin sign-off:
+
+```bash
+git commit -s
+```
+
+That appends a `Signed-off-by` line. The name and email belong in that git trailer. Do not put personal data into source, docs, fixtures, or CI.
+
+By signing off you certify that you can submit the change under the Apache License 2.0, and that all of the following are true:
+
+- The contribution is your original work.
+- It does not include employer confidential information.
+- It does not include knowledge obtained in violation of a software license or an end-user license agreement (EULA).
+
+## Original work and proprietary material
+
+Do not vendor or redistribute vendor SDKs, DLLs, headers, or proprietary libraries. A format that needs a vendor library calls the user's own installed software through an official API or export, as [LEGAL.md](LEGAL.md) describes. Core does not reverse engineer undocumented proprietary binaries.
+
 ## Add an adapter
 
-Copy the template, implement the four methods, add fixtures, and open a pull request.
+Pick the thinnest tier in [docs/DESIGN.md](docs/DESIGN.md#adapter-tiers).
 
-1. Copy `src/anygit/adapters/_template.py` to a new module under `src/anygit/adapters/`. The module name must not start with `_`. Discovery skips underscore names, so the template does not register itself.
-2. Implement `parse`, `render`, `diff`, and `merge`. Set `id` and `extensions`. Export the instance as module-level `ADAPTER`.
-3. Use the reference designator — the engineer's name for the part — as the component key. UUID-only changes are ignored.
-4. Add fixtures and tests. Fixtures are LF, small, and synthetic. They contain no company data, personal data, secrets, tokens, or credentials. Cover a semantic value change (`R12 value 10k -> 4.7k`), a clean three-way merge, and a real conflict whose stderr contains `base='10k' ours='4.7k' theirs='1k'`.
-5. Open a pull request. Describe the format, how to try `anygit diff` and `anygit merge-driver`, and that the change includes no secrets.
+1. Declarative (tier a): add a TOML spec for an `xml`, `json`, `zip-xml`, or `ini` container when field-level merge is enough.
+2. Minimal code (tier b): run `anygit new-adapter <name>`. It writes `src/anygit/adapters/<name>.py`, a test, and `tests/fixtures/<name>/`. Implement `parse` and `serialize`. Set `id` and `extensions`. Export `ADAPTER`.
+3. Custom (tier c): copy `src/anygit/adapters/_template.py` to a new module under `src/anygit/adapters/`. The module name must not start with `_`. Discovery skips underscore names, so the template does not register itself. Implement `parse`, `render`, `diff`, and `merge`. Set `id` and `extensions`. Export the instance as module-level `ADAPTER`.
+4. Out of tree: publish entry-point group `anygit.adapters`, or an executable that speaks the JSON protocol in [docs/DESIGN.md](docs/DESIGN.md#external-json-protocol).
+
+Then:
+
+1. Use the reference designator, the engineer's name for the part, as the component key. UUID-only changes are ignored.
+2. Add fixtures and tests. Run `anygit test-adapter <name>`. Fixtures are LF, small, and synthetic. Cover a semantic value change (`R12 value 10k -> 4.7k`), a clean three-way merge, and a real conflict whose stderr contains `base='10k' ours='4.7k' theirs='1k'`.
+3. Open a pull request signed off with `git commit -s`. Describe the format, how to try `anygit diff` and `anygit merge-driver`, and that the change includes no secrets.
+
+## Fixture provenance
+
+A fixture is a file we generate, or a file whose license explicitly allows redistribution. Record every fixture's path, source, and license in `tests/fixtures/PROVENANCE.md`:
+
+```markdown
+| Path | Source | License |
+| --- | --- | --- |
+| tests/fixtures/<name>/base.kicad_sch | generated for Anygit | Apache-2.0 |
+```
+
+Every file under `tests/fixtures/` except `PROVENANCE.md` has a row. Add the rows in the same change as the fixtures. Fixtures contain no company data, personal data, secrets, tokens, or credentials.
 
 Leave `src/anygit/adapters/__init__.py` unchanged. `anygit.registry` imports every public submodule and registers `ADAPTER`.
 
@@ -42,4 +79,4 @@ Use `git config --local` for Anygit wiring as well. Keep real names and real add
 
 Say what changed, how to try it, and that no secrets are included. Phase 1 CI runs on GitHub Actions (`ubuntu-latest`, Python 3.11 and 3.12) with `pip install -e ".[dev]"` and `pytest`, using `actions/checkout` and `actions/setup-python`. CI does not embed secrets.
 
-The desktop tray and the visual diff viewer are specified in [docs/DESIGN.md](docs/DESIGN.md#later-companions). They are not phase 1 work. Phase 1 also leaves clean and smudge filters unset.
+The desktop tray, the visual diff viewer, a community adapter index, and AI-assisted adapter drafting are specified in [docs/DESIGN.md](docs/DESIGN.md#later-companions). They are not phase 1 work. Phase 1 also leaves clean and smudge filters unset.
