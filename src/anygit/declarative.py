@@ -1,8 +1,9 @@
 """Declarative (tier a) adapters.
 
 A TOML spec names a container, an entity node, an identity field, and the
-highlight fields. Built-in engines parse and render. Diff, merge, and
-conflict reporting come from :class:`anygit.adapter.Adapter`.
+highlight fields. This projection supports semantic diffs and comparisons
+but lacks the source spans needed to update existing files losslessly.
+The merge driver falls back to a text merge or reports a binary conflict.
 
 TOML is the preferred spec format (``tomllib``). A small YAML subset is
 accepted for the same flat keys and string lists. Drop a ``*.toml`` file in
@@ -36,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree
 
-from anygit.adapter import Adapter, Document
+from anygit.adapter import Adapter, Document, DuplicateKeyError
 
 _CONTAINERS = frozenset({"xml", "json", "zip-xml", "ini"})
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -57,6 +58,7 @@ class DeclarativeAdapter(Adapter):
     """Tier a adapter built from a :class:`Spec`."""
 
     tier = "a"
+    writes_merges = False
 
     def __init__(self, spec: Spec) -> None:
         self.spec = spec
@@ -67,9 +69,18 @@ class DeclarativeAdapter(Adapter):
         parser = _PARSERS[self.spec.container]
         return parser(data, self.spec)
 
+    def unmodeled_changes(self, base_bytes: bytes, side_bytes: bytes) -> bool:
+        """Treat every edit as unsafe for semantic writeback."""
+        return base_bytes != side_bytes
+
     def render(self, document: Document, original: bytes | None = None) -> bytes:
+        """Create a new file, or return unchanged source bytes verbatim."""
+        if original is not None:
+            if self.parse(original).components != document.components:
+                raise ValueError(f"{self.id}: declarative adapters are diff-only")
+            return original
         renderer = _RENDERERS[self.spec.container]
-        return renderer(document, self.spec, original)
+        return renderer(document, self.spec)
 
 
 def load_spec(path: str | Path) -> DeclarativeAdapter:
@@ -210,9 +221,19 @@ def _selected_fields(spec: Spec, values: dict[str, str]) -> dict[str, str]:
     return {name: values[name] for name in names if name in values and name != spec.identity}
 
 
+def _json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject ambiguous keys before json.loads can discard an identity."""
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise DuplicateKeyError(key)
+        values[key] = value
+    return values
+
+
 def _parse_json(data: bytes, spec: Spec) -> Document:
     try:
-        payload = json.loads(data.decode("utf-8"))
+        payload = json.loads(data.decode("utf-8"), object_pairs_hook=_json_object)
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"{spec.id}: invalid JSON: {exc}") from exc
     if isinstance(payload, list):
@@ -221,26 +242,23 @@ def _parse_json(data: bytes, spec: Spec) -> Document:
         nodes = payload[spec.entity]
     else:
         raise ValueError(f"{spec.id}: JSON must contain a '{spec.entity}' array")
-    components: dict[str, dict[str, str]] = {}
+    document = Document(spec.id)
     for node in nodes:
         if not isinstance(node, dict):
             raise ValueError(f"{spec.id}: entity is not an object")
         if spec.identity not in node or node[spec.identity] is None:
             raise ValueError(f"{spec.id}: missing {spec.identity}")
         key = _as_str(node[spec.identity])
-        if key in components:
-            raise ValueError(f"{spec.id}: duplicate {spec.identity} {key}")
         scalars = {
             str(name): _as_str(value)
             for name, value in node.items()
             if name != spec.identity and value is not None and not isinstance(value, (dict, list))
         }
-        components[key] = _selected_fields(spec, scalars)
-    return Document(format_id=spec.id, components=components)
+        document.add(key, _selected_fields(spec, scalars))
+    return document
 
 
-def _render_json(document: Document, spec: Spec, original: bytes | None = None) -> bytes:
-    del original
+def _render_json(document: Document, spec: Spec) -> bytes:
     items: list[dict[str, str]] = []
     for key in sorted(document.components):
         item = {spec.identity: key}
@@ -256,11 +274,13 @@ def _parse_xml(data: bytes, spec: Spec) -> Document:
         root = ElementTree.fromstring(data)
     except ElementTree.ParseError as exc:
         raise ValueError(f"{spec.id}: invalid XML: {exc}") from exc
-    components: dict[str, dict[str, str]] = {}
+    document = Document(spec.id)
     for element in root.iter(spec.entity):
         values = {str(name): str(value) for name, value in element.attrib.items()}
         for child in list(element):
             if child.tag in values:
+                if child.tag == spec.identity:
+                    raise DuplicateKeyError(spec.identity)
                 continue
             text = (child.text or "").strip()
             if text:
@@ -268,14 +288,11 @@ def _parse_xml(data: bytes, spec: Spec) -> Document:
         if spec.identity not in values:
             raise ValueError(f"{spec.id}: missing {spec.identity}")
         key = values[spec.identity]
-        if key in components:
-            raise ValueError(f"{spec.id}: duplicate {spec.identity} {key}")
-        components[key] = _selected_fields(spec, values)
-    return Document(format_id=spec.id, components=components)
+        document.add(key, _selected_fields(spec, values))
+    return document
 
 
-def _render_xml(document: Document, spec: Spec, original: bytes | None = None) -> bytes:
-    del original
+def _render_xml(document: Document, spec: Spec) -> bytes:
     root = ElementTree.Element("document")
     for key in sorted(document.components):
         element = ElementTree.SubElement(root, spec.entity)
@@ -283,17 +300,6 @@ def _render_xml(document: Document, spec: Spec, original: bytes | None = None) -
         for field in sorted(document.components[key]):
             element.set(field, document.components[key][field])
     return ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
-
-
-def _xml_entry_name(original: bytes | None) -> str:
-    if not original:
-        return "content.xml"
-    try:
-        with zipfile.ZipFile(io.BytesIO(original)) as archive:
-            names = [name for name in archive.namelist() if name.lower().endswith(".xml")]
-    except zipfile.BadZipFile:
-        return "content.xml"
-    return names[0] if names else "content.xml"
 
 
 def _parse_zip_xml(data: bytes, spec: Spec) -> Document:
@@ -308,14 +314,11 @@ def _parse_zip_xml(data: bytes, spec: Spec) -> Document:
     return _parse_xml(payload, spec)
 
 
-def _render_zip_xml(
-    document: Document, spec: Spec, original: bytes | None = None
-) -> bytes:
-    entry = _xml_entry_name(original)
-    payload = _render_xml(document, spec, None)
+def _render_zip_xml(document: Document, spec: Spec) -> bytes:
+    payload = _render_xml(document, spec)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr(entry, payload)
+        archive.writestr("content.xml", payload)
     return buffer.getvalue()
 
 
@@ -329,17 +332,19 @@ def _parse_ini(data: bytes, spec: Spec) -> Document:
     parser = _ini_parser()
     try:
         parser.read_string(data.decode("utf-8"))
+    except configparser.DuplicateSectionError as exc:
+        raise DuplicateKeyError(exc.section) from exc
     except (UnicodeError, configparser.Error) as exc:
         raise ValueError(f"{spec.id}: invalid ini: {exc}") from exc
-    components: dict[str, dict[str, str]] = {}
+    document = Document(spec.id)
     for section in parser.sections():
         values = {key: parser.get(section, key) for key in parser[section]}
-        components[section] = _selected_fields(spec, values)
-    return Document(format_id=spec.id, components=components)
+        document.add(section, _selected_fields(spec, values))
+    return document
 
 
-def _render_ini(document: Document, spec: Spec, original: bytes | None = None) -> bytes:
-    del spec, original
+def _render_ini(document: Document, spec: Spec) -> bytes:
+    del spec
     parser = _ini_parser()
     for key in sorted(document.components):
         parser[key] = {

@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import os
+import stat
+import subprocess
 import sys
+import tempfile
+from copy import deepcopy
 from pathlib import Path
 
-from anygit.adapter import Conflict
+from anygit.adapter import Adapter, Conflict, Document, DuplicateKeyError
 from anygit.diffing import format_changes, format_document
 from anygit.registry import by_id, discover, for_path
 from anygit.repo import init_repository
@@ -28,12 +33,32 @@ def main(argv: list[str] | None = None) -> None:
 
 def run(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_protect_paths(sys.argv[1:] if argv is None else argv))
     handler = getattr(args, "handler", None)
     if handler is None:
         parser.print_help()
         return 2
     return int(handler(args))
+
+
+def _protect_paths(argv: list[str]) -> list[str]:
+    """Supply the missing -- in already installed Git driver commands.
+
+    Only rewrite complete invocations. In particular, keep standalone help
+    and commands that already include a separator working as usual.
+    """
+    if not argv:
+        return argv
+    if argv[0] == "merge-driver":
+        if len(argv) == 7 and argv[1] == "--format":
+            return [*argv[:3], "--", *argv[3:]]
+        if len(argv) == 6 and argv[1].startswith("--format="):
+            return [*argv[:2], "--", *argv[2:]]
+    if argv[0] == "diff" and len(argv) == 3:
+        return ["diff", "--", *argv[1:]]
+    if argv[0] == "textconv" and len(argv) == 2 and argv[1] not in ("-h", "--help"):
+        return ["textconv", "--", argv[1]]
+    return argv
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -73,6 +98,10 @@ def build_parser() -> argparse.ArgumentParser:
     merge_parser = sub.add_parser(
         "merge-driver",
         help="Three-way merge driver for git (%%O %%A %%B %%P)",
+        description=(
+            "Exit 0 for a verified merge, 1 for conflicts, or 129 on an I/O "
+            "or git merge-file error. Errors leave the current file unchanged."
+        ),
     )
     merge_parser.add_argument("--format", required=True, help="Adapter id")
     merge_parser.add_argument("ancestor", help="Merge base (%%O)")
@@ -113,14 +142,24 @@ def _cmd_textconv(args: argparse.Namespace) -> int:
         adapter = for_path(path)
         if adapter is None:
             raise ValueError(f"no adapter for {path.name}")
-        document = adapter.parse(path.read_bytes())
+        data = path.read_bytes()
+        # A projection may reject or hide unresolved conflicts. Keep the
+        # competing source lines visible in git diff in either case.
+        if b"<<<<<<< ours" in data and b">>>>>>> theirs" in data:
+            text = data.decode("utf-8", errors="backslashreplace")
+        else:
+            text = format_document(adapter.parse(data))
+    except DuplicateKeyError:
+        text = data.decode("utf-8", errors="backslashreplace")
     except (OSError, ValueError, UnicodeError) as exc:
         # Git aborts diff and log when textconv exits non-zero. Keep going
         # and fall back to the file bytes.
         _error(str(exc))
         _write_textconv_fallback(path)
         return 0
-    sys.stdout.write(format_document(document))
+    sys.stdout.write(text)
+    if text and not text.endswith("\n"):
+        sys.stdout.write("\n")
     return 0
 
 
@@ -156,26 +195,196 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 
 def _cmd_merge(args: argparse.Namespace) -> int:
-    adapter = by_id(args.format)
-    if adapter is None:
-        _error(f"unknown format {args.format}")
-        return 2
+    """Return 0 for success, 1 for a conflict, 129 for driver failure."""
     current = Path(args.current)
     try:
-        original = current.read_bytes()
-        base = adapter.parse(Path(args.ancestor).read_bytes())
-        ours = adapter.parse(original)
-        theirs = adapter.parse(Path(args.other).read_bytes())
-        result = adapter.merge(base, ours, theirs)
-        rendered = adapter.render(result.document, original=original)
-        current.write_bytes(rendered)
-    except (OSError, ValueError, UnicodeError) as exc:
-        _error(str(exc))
-        return 2
-    if result.conflicts:
-        _write_conflicts(args.pathname, result.conflicts)
-        return 1
-    return 0
+        adapter = by_id(args.format)
+        if adapter is None:
+            raise ValueError(f"unknown format {args.format}")
+    except (Exception, SystemExit) as exc:
+        _merge_message(f"anygit conflict: {args.pathname}: {exc}")
+        adapter = None
+
+    try:
+        base = Path(args.ancestor).read_bytes()
+        ours = current.read_bytes()
+        theirs = Path(args.other).read_bytes()
+        data, status = _merge_bytes(adapter, args.pathname, base, ours, theirs)
+        if data != ours:
+            _atomic_write(current, data)
+        return status
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        # Git versions that distinguish fatal errors require a status >128.
+        detail = f"{type(exc).__name__}: {exc}"
+        _merge_message(f"anygit: {args.pathname}: merge failed: {detail}")
+        return 129
+
+
+def _merge_bytes(
+    adapter: Adapter | None, pathname: str, base: bytes, ours: bytes, theirs: bytes
+) -> tuple[bytes, int]:
+    expected: Document | None = None
+    conflict_adapter = None
+    if adapter is not None:
+        try:
+            # Git supplies an empty ancestor when both branches add the file.
+            base_doc = (
+                _parse_input(adapter, "base", base) if base else Document(adapter.id)
+            )
+            our_doc = _parse_input(adapter, "ours", ours)
+            their_doc = _parse_input(adapter, "theirs", theirs)
+            result = adapter.merge(base_doc, our_doc, their_doc)
+            if result.conflicts:
+                conflict_adapter = adapter
+                _write_conflicts(pathname, result.conflicts)
+            else:
+                expected = result.document
+                # Even a binary file can be taken verbatim on a one-sided edit.
+                if (ours == theirs or theirs == base) and (
+                    our_doc.components == expected.components
+                ):
+                    return ours, 0
+                if ours == base and their_doc.components == expected.components:
+                    return theirs, 0
+                rendered = _render_merge(
+                    adapter, pathname, base, ours, theirs, expected
+                )
+                if rendered is not None:
+                    return rendered, 0
+        except (Exception, SystemExit) as exc:
+            # A broken plugin must neither abort Git nor signal success via sys.exit(0).
+            detail = f"{type(exc).__name__}: {exc}"
+            _merge_message(f"anygit: {pathname}: {detail}, trying text merge")
+
+    if any(b"\0" in data for data in (base, ours, theirs)):
+        _merge_message(f"anygit conflict: {pathname}: binary file, keeping ours")
+        return ours, 1
+
+    merged, conflicted = _text_merge(
+        base, ours, theirs, check_resolutions=conflict_adapter
+    )
+    if conflicted:
+        if expected is not None:
+            _merge_message(f"anygit conflict: {pathname}: overlapping text edits")
+        return merged, 1
+    if adapter is not None and expected is not None:
+        if _matches(adapter, merged, expected):
+            return merged, 0
+        _merge_message(f"anygit conflict: {pathname}: text merge failed validation")
+
+    # Disjoint lines can still conflict semantically or introduce duplicates.
+    # Show both complete inputs when Git found no hunk to mark.
+    return _marked_conflict(base, ours, theirs), 1
+
+
+def _parse_input(adapter: Adapter, name: str, data: bytes) -> Document:
+    try:
+        return adapter.parse(data)
+    except Exception as exc:
+        raise ValueError(f"cannot parse {name}: {exc}") from exc
+
+
+def _render_merge(
+    adapter: Adapter,
+    pathname: str,
+    base: bytes,
+    ours: bytes,
+    theirs: bytes,
+    expected: Document,
+) -> bytes | None:
+    if not adapter.writes_merges:
+        return None
+    if adapter.unmodeled_changes(base, ours) or adapter.unmodeled_changes(base, theirs):
+        return None
+    # A serializer can mutate its input. Keep the validation target
+    # independent of those changes, including nested field mappings.
+    try:
+        rendered = adapter.render(deepcopy(expected), original=ours)
+    except (ValueError, NotImplementedError) as exc:
+        _merge_message(f"anygit: {pathname}: render failed: {exc}, trying text merge")
+        return None
+    if _matches(adapter, rendered, expected):
+        return rendered
+    _merge_message(
+        f"anygit: {pathname}: render did not reproduce merged fields, trying text merge"
+    )
+    return None
+
+
+def _matches(adapter: Adapter, data: bytes, expected: Document) -> bool:
+    try:
+        return adapter.parse(data).components == expected.components
+    except (Exception, SystemExit):
+        # Invalid generated data is unsafe even when all inputs were valid.
+        return False
+
+
+def _text_merge(
+    base: bytes, ours: bytes, theirs: bytes, *, check_resolutions: Adapter | None = None
+) -> tuple[bytes, bool]:
+    """Run Git on byte snapshots, never on the driver's live files."""
+    with tempfile.TemporaryDirectory(prefix="anygit-") as directory:
+        for name, data in (("base", base), ("ours", ours), ("theirs", theirs)):
+            (Path(directory) / name).write_bytes(data)
+        merged, conflicted = _merge_file(directory)
+        if conflicted and check_resolutions is not None:
+            # An unrelated text hunk can leave two additions of the same
+            # component outside the markers in one or both resolutions.
+            for option in ("--ours", "--theirs"):
+                resolved, _ = _merge_file(directory, option)
+                try:
+                    check_resolutions.parse(resolved)
+                except (Exception, SystemExit):
+                    return _marked_conflict(base, ours, theirs), True
+        return merged, conflicted
+
+
+def _merge_file(directory: str, resolution: str | None = None) -> tuple[bytes, bool]:
+    command = ["git", "merge-file", "-p", "--diff3"]
+    if resolution is not None:
+        command.append(resolution)
+    result = subprocess.run(
+        [*command, "ours", "base", "theirs"],
+        cwd=directory,
+        capture_output=True,
+        check=False,
+    )
+    # merge-file returns a conflict count capped at 127, or an error.
+    if result.returncode == 0:
+        return result.stdout, False
+    if (
+        resolution is None
+        and 1 <= result.returncode <= 127
+        and b"<<<<<<< ours" in result.stdout
+    ):
+        return result.stdout, True
+    detail = result.stderr.decode("utf-8", errors="replace").strip()
+    raise ValueError(f"git merge-file failed ({result.returncode}): {detail}")
+
+
+def _marked_conflict(base: bytes, ours: bytes, theirs: bytes) -> bytes:
+    def lines(data: bytes) -> bytes:
+        return data + b"\n" if data and not data.endswith(b"\n") else data
+
+    return (
+        b"<<<<<<< ours\n" + lines(ours)
+        + b"||||||| base\n" + lines(base)
+        + b"=======\n" + lines(theirs)
+        + b">>>>>>> theirs\n"
+    )
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    mode = stat.S_IMODE(path.stat().st_mode)
+    temporary = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with temporary:
+            temporary.write(data)
+        os.chmod(temporary.name, mode)
+        os.replace(temporary.name, path)
+    except BaseException:
+        Path(temporary.name).unlink(missing_ok=True)
+        raise
 
 
 def _cmd_adapters(_args: argparse.Namespace) -> int:
@@ -253,7 +462,16 @@ def _write_conflicts(pathname: str, conflicts: list[Conflict]) -> None:
     ordered = sorted(conflicts, key=lambda item: (item.key, item.field))
     lines = [f"anygit conflict: {pathname}"]
     lines.extend(_format_conflict(item) for item in ordered)
-    sys.stderr.write("\n".join(lines) + "\n")
+    _merge_message("\n".join(lines))
+
+
+def _merge_message(message: str) -> None:
+    try:
+        sys.stderr.write(message + "\n")
+    except (OSError, ValueError):
+        # main treats a broken display pipe as success. A driver must keep
+        # reporting its actual status even when the diagnostic cannot be read.
+        pass
 
 
 def _format_conflict(conflict: Conflict) -> str:

@@ -348,9 +348,11 @@ def test_diff_unknown_extension_exits_2(tmp_path: Path) -> None:
     assert "no adapter" in err
 
 
-def test_merge_unknown_format_exits_2(tmp_path: Path) -> None:
-    for name in ("a", "b", "c"):
-        (tmp_path / name).write_text("x\n", encoding="utf-8")
+def test_merge_unknown_format_marks_conflict(tmp_path: Path) -> None:
+    # Git can combine these lines, but no adapter can validate the result.
+    (tmp_path / "a").write_bytes(b"x\ny\nz\n")
+    (tmp_path / "b").write_bytes(b"ours\ny\nz\n")
+    (tmp_path / "c").write_bytes(b"x\ny\ntheirs\n")
     code, _out, err = invoke(
         [
             "merge-driver",
@@ -362,8 +364,12 @@ def test_merge_unknown_format_exits_2(tmp_path: Path) -> None:
             "file",
         ]
     )
-    assert code == 2
+    assert code == 1
     assert "unknown format" in err
+    assert (tmp_path / "b").read_bytes() == (
+        b"<<<<<<< ours\nours\ny\nz\n||||||| base\nx\ny\nz\n"
+        b"=======\nx\ny\ntheirs\n>>>>>>> theirs\n"
+    )
 
 
 def test_textconv_parse_error_does_not_abort(

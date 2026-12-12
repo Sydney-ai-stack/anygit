@@ -3,8 +3,8 @@
 Identity is the engineer's reference designator (the component key), not a
 tool UUID. Three tiers share this module:
 
-* Tier a, declarative: a TOML spec loaded by ``anygit.declarative``. The
-  generic engines parse and render. Diff and merge come from :class:`Adapter`.
+* Tier a, declarative: a TOML spec loaded by ``anygit.declarative``. Existing
+  files support semantic diff and use the driver's text merge fallback.
 * Tier b, minimal code: subclass :class:`ParseSerializeAdapter` and implement
   ``parse`` and ``serialize``. Diff, merge, textconv, and the merge driver
   come from core.
@@ -17,7 +17,7 @@ tool UUID. Three tiers share this module:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -37,11 +37,25 @@ class Conflict:
     theirs: str | None
 
 
+class DuplicateKeyError(ValueError):
+    """An ambiguous identity. The merge driver treats this as a conflict."""
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        super().__init__(f"duplicate key {key!r}")
+
+
 @dataclass
 class Document:
     format_id: str
     # key -> field -> value. key is the engineer's name (reference designator).
-    components: dict[str, dict[str, str]]
+    components: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    def add(self, key: str, fields: dict[str, str]) -> None:
+        """Use while parsing so even identical repeated keys are detected."""
+        if key in self.components:
+            raise DuplicateKeyError(key)
+        self.components[key] = fields
 
 
 @dataclass
@@ -59,6 +73,8 @@ class Adapter:
     """
 
     tier = "c"
+    # Set to False if the driver must never render a merged document.
+    writes_merges = True
     id: str
     extensions: tuple[str, ...] = ()
 
@@ -67,6 +83,27 @@ class Adapter:
 
     def render(self, document: Document, original: bytes | None = None) -> bytes:
         raise NotImplementedError
+
+    def unmodeled_changes(self, base_bytes: bytes, side_bytes: bytes) -> bool:
+        """Can changes from the base escape a field-level merge?
+
+        Return True to request a three-way text merge. Override this when
+        comparing format-specific source spans is more precise, or when
+        render cannot safely apply some changes (such as new components).
+        False means the modeled changes account for every byte that changed.
+        """
+        if base_bytes == side_bytes:
+            return False
+        side = self.parse(side_bytes)
+        # A lossy renderer may happen to reproduce a deleted comment. With
+        # no field changes, the entire byte difference is outside the model.
+        base = self.parse(base_bytes) if base_bytes else Document(self.id)
+        if side.components == base.components:
+            return True
+        try:
+            return self.render(side, original=base_bytes) != side_bytes
+        except (ValueError, NotImplementedError):
+            return True
 
     def diff(self, before: Document, after: Document) -> list[FieldChange]:
         """Field changes between two documents, sorted by ``(key, field)``."""
@@ -92,12 +129,12 @@ class Adapter:
 
         Unchanged fields and single-side edits are taken from the edited
         side. Both sides setting the same new value keeps that value. Both
-        sides setting different values conflict and the rendered document
-        keeps ours. A component that exists on only one side is kept. A
+        sides setting different values conflict and the result document
+        keeps ours. A component added on only one side is kept. A
         component deleted on one side and unchanged on the other is deleted.
         A component deleted on one side and modified on the other conflicts
-        and the modified component is kept. Identical adds collapse to one
-        copy.
+        and the modified component is kept. Independent additions under the
+        same key conflict unless their fields are identical.
         """
         conflicts: list[Conflict] = []
         components: dict[str, dict[str, str]] = {}
@@ -126,9 +163,14 @@ def _merge_component(
     theirs: dict[str, str] | None,
 ) -> tuple[dict[str, str] | None, list[Conflict]]:
     if ours is not None and theirs is not None and base is None:
-        if ours == theirs:
-            return dict(ours), []
-        return _merge_fields(key, {}, ours, theirs)
+        # Without a common component, combining even disjoint fields could
+        # invent a part that neither side added.
+        conflicts = [
+            Conflict(key, field, None, ours.get(field), theirs.get(field))
+            for field in sorted(ours.keys() | theirs.keys())
+            if ours.get(field) != theirs.get(field)
+        ]
+        return dict(ours), conflicts
     if base is None and ours is not None and theirs is None:
         return dict(ours), []
     if base is None and theirs is not None and ours is None:

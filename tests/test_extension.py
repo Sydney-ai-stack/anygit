@@ -191,7 +191,10 @@ def test_parse_serialize_adapter_uses_core_merge() -> None:
     assert adapter.render(result.document) == adapter.serialize(result.document)
 
 
-def test_external_executable_protocol(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def external_widget(
+    tmp_path: Path, git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> ExternalAdapter:
     script = tmp_path / "widget_adapter.py"
     script.write_text(
         "\n".join(
@@ -223,7 +226,7 @@ def test_external_executable_protocol(tmp_path: Path, monkeypatch: pytest.Monkey
                 "    return text.encode()",
                 "if op == 'parse':",
                 "    text = base64.b64decode(request['data_b64']).decode()",
-                "    payload = {'version': 1, 'ok': True, 'document': {'format_id': 'widget', 'components': components_of(text)}}",
+                "    payload = {'version': 1, 'ok': True, 'document': {'format_id': 'widget-v1', 'components': components_of(text)}}",
                 "elif op == 'render':",
                 "    data = render(request['document'])",
                 "    payload = {'version': 1, 'ok': True, 'data_b64': base64.b64encode(data).decode()}",
@@ -235,18 +238,18 @@ def test_external_executable_protocol(tmp_path: Path, monkeypatch: pytest.Monkey
         encoding="utf-8",
     )
     command = f"{sys.executable} {script}"
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init")
-    _git(repo, "config", "--local", "user.name", "Anygit CI")
-    _git(repo, "config", "--local", "user.email", "anygit-ci@example.com")
-    _git(repo, "config", "--local", "anygit.adapter.widget.command", command)
-    _git(repo, "config", "--local", "anygit.adapter.widget.extensions", ".widget")
-    monkeypatch.chdir(repo)
+    _git(git_repo, "config", "--local", "anygit.adapter.widget.command", command)
+    _git(git_repo, "config", "--local", "anygit.adapter.widget.extensions", ".widget")
+    monkeypatch.chdir(git_repo)
     reset()
     found = [adapter for adapter in discover() if adapter.id == "widget"]
     assert len(found) == 1
-    adapter = found[0]
+    assert isinstance(found[0], ExternalAdapter)
+    return found[0]
+
+
+def test_external_executable_protocol(external_widget: ExternalAdapter) -> None:
+    adapter = external_widget
     document = adapter.parse(b"R12 value=10k\n")
     assert document.components == {"R12": {"value": "10k"}}
     assert adapter.render(document) == b"R12 value=10k\n"
@@ -254,6 +257,21 @@ def test_external_executable_protocol(tmp_path: Path, monkeypatch: pytest.Monkey
     assert "R12 value 10k -> 4.7k" in __import__(
         "anygit.diffing", fromlist=["format_changes"]
     ).format_changes(adapter.diff(document, changed))
+
+
+def test_external_merge_driver_accepts_different_format_id(
+    external_widget: ExternalAdapter,
+) -> None:
+    base = b"R1 value=1\nR2 value=2\n"
+    assert external_widget.parse(base).format_id == "widget-v1"
+    Path("base").write_bytes(base)
+    Path("ours").write_bytes(b"R1 value=3\nR2 value=2\n")
+    Path("theirs").write_bytes(b"R1 value=1\nR2 value=4\n")
+    code, _, err = invoke(
+        ["merge-driver", "--format", "widget", "base", "ours", "theirs", "part.widget"]
+    )
+    assert code == 0, err
+    assert Path("ours").read_bytes() == b"R1 value=3\nR2 value=4\n"
 
 
 def test_entry_point_registers_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
