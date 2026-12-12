@@ -7,8 +7,9 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from anygit import registry
 from anygit.adapter import Adapter
-from anygit.registry import attribute_pattern, canonical_extension, discover, path_matches
+from anygit.registry import attribute_pattern, canonical_extension, path_matches
 
 
 class GitError(RuntimeError):
@@ -63,7 +64,7 @@ def detect(root: Path) -> list[WiredAdapter]:
     ``.git`` is skipped. An ``.asc`` file counts only when it starts with
     ``Version 4`` or contains ``SYMATTR``.
     """
-    adapters = discover()
+    adapters = registry.discover()
     hits: dict[str, set[str]] = {adapter.id: set() for adapter in adapters}
     by_adapter = {adapter.id: adapter for adapter in adapters}
     for file_path in iter_files(root):
@@ -141,7 +142,11 @@ def update_gitattributes(root: Path, lines: dict[str, str]) -> None:
 
 
 def configure_adapter(root: Path, adapter: Adapter) -> None:
-    """Repo-local textconv and merge driver for ``adapter.id``."""
+    """Repo-local textconv and merge driver for ``adapter.id``.
+
+    textconv is read-only. Phase 1 does not install a clean or smudge filter,
+    so committed bytes stay exactly as the engineering tool wrote them.
+    """
     ident = adapter.id
     git(root, ["config", "--local", f"diff.anygit-{ident}.textconv", "anygit textconv"])
     git(root, ["config", "--local", f"diff.anygit-{ident}.cachetextconv", "true"])
