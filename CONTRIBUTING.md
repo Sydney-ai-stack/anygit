@@ -38,7 +38,7 @@ Pick the thinnest tier in [docs/DESIGN.md](docs/DESIGN.md#adapter-tiers).
 Then:
 
 1. For LTspice, use the instance name as the component key. For KiCad, use the symbol uuid. A uuid-only edit is a real change.
-2. Add fixtures under `tests/fixtures/<name>/`, one file per stem: `base` (`R12` value `10k`), `ours` (`R12` value `4.7k`), `theirs` (`R12` value `10k` and one other field changed), `conflict_ours` (`R12` value `4.7k`), and `conflict_theirs` (`R12` value `1k`). Run `anygit test-adapter <name>`. Fixtures are LF, small, and synthetic. The checks expect `R12 value 10k -> 4.7k` and a conflict whose stderr contains `base='10k' ours='4.7k' theirs='1k'`.
+2. Add fixtures under `tests/fixtures/<name>/`. `kicad_sch` also accepts `tests/fixtures/kicad`. Each role uses `base`, or `ours` / `r12_value_4k7`, `theirs` / `r12_footprint_0603` / `r12_tolerance_5`, `conflict_ours` / `r12_value_4k7`, and `conflict_theirs` / `r12_value_1k`. `base` is `R12` value `10k`. Run `anygit test-adapter <name>`. Fixtures are LF, small, and synthetic. The checks expect `R12 value 10k -> 4.7k` and a conflict whose stderr contains `base='10k' ours='4.7k' theirs='1k'`.
 3. Open a pull request signed off with `git commit -s`. Describe the format, how to try `anygit diff` and `anygit merge-driver`, and that the change includes no secrets.
 
 ## Fixture provenance
@@ -58,6 +58,10 @@ Leave `src/anygit/adapters/__init__.py` unchanged. `anygit.registry` imports eve
 `anygit init` writes `merge.anygit-<id>.recursive` as `anygit-virtual-<id>` for `kicad_sch` and `ltspice`. It writes `merge.anygit-virtual-<id>.driver` as `anygit merge-driver --virtual-base --format <id> -- %O %A %B %P %L`. An old value of `binary` or `anygit-<id>` is replaced, with a notice on stderr. A user-set value is left alone. Existing repositories should run `anygit init` again. LTspice has no uuids, so a simultaneous rename, move, and attribute edit cannot always be detected.
 
 `render` returns bytes that `parse` accepts. When `original` is provided, keep the syntax the adapter does not model. The dataclasses, textconv layout, diff lines, and conflict stderr format are in [docs/DESIGN.md](docs/DESIGN.md#adapter-interface).
+
+## Known limitations
+
+After upgrading, rerun `anygit init` to replace an old `recursive=binary` setting. KiCad items without a uuid (`bus_alias`, `title_block`, `sheet_instances`) are only partly checked. KiCad may over-conflict, with whole-file markers and no data loss, on different cells of one table, on a reference clash plus an edit of another symbol, and when a wire or other non-symbol item is deleted on one side and moved or edited on the other. LTspice has no uuids, so a simultaneous rename, move, and edit can slip through, and LTspice merges keep ours' line endings. Criss-cross histories with three or more merge bases need a manual merge. The same list is in [docs/DESIGN.md](docs/DESIGN.md#known-limitations).
 
 ## Tests
 

@@ -89,12 +89,12 @@ git diff / git merge
 | `anygit init [PATH]` | Detect known files and wire Git for this repository. |
 | `anygit textconv FILE` | Print the normalized text form. The format follows the file extension. |
 | `anygit diff FILE_A FILE_B` | Print semantic change lines. Exit 0 if unchanged, 1 if changed, 2 on usage or parse error. |
-| `anygit merge-driver --format FORMAT ANCESTOR CURRENT OTHER PATHNAME` | Three-way merge. Write the result to `CURRENT`. Exit 0 if clean, 1 on a conflict, 129 on an I/O or `git merge-file` error. Exit 129 leaves `CURRENT` unchanged. |
+| `anygit merge-driver --format FORMAT [--virtual-base] ANCESTOR CURRENT OTHER PATHNAME [MARKER_SIZE]` | Three-way merge. Write the result to `CURRENT`. `--format` is required. `--virtual-base` merges two common ancestors. `MARKER_SIZE` is Git's `%L` (default 7). Exit 0 if clean, 1 on a conflict, 129 on an I/O or `git merge-file` error. Exit 129 leaves `CURRENT` unchanged, unless `--virtual-base` is set, in which case the driver tries to mark the base as unresolved. |
 | `anygit adapters` | Print one adapter id per line. |
 | `anygit new-adapter NAME` | Write a skeleton module, a test, and `tests/fixtures/<name>/`. |
 | `anygit test-adapter NAME` | Run conformance on that adapter's fixtures. Exit non-zero on failure. |
 
-Git appends the path after `--`, so the configured textconv command is `anygit textconv --`. The merge driver is `anygit merge-driver --format <id> -- %O %A %B %P`. `anygit init` sets `merge.anygit-<id>.recursive` to `anygit-virtual-<id>`, and sets `merge.anygit-virtual-<id>.driver` to `anygit merge-driver --virtual-base --format <id> -- %O %A %B %P %L`. The ids are `kicad_sch` and `ltspice`.
+Git appends the path after `--`, so the configured textconv command is `anygit textconv --`. The merge driver is `anygit merge-driver --format <id> -- %O %A %B %P %L`. `anygit init` sets `merge.anygit-<id>.recursive` to `anygit-virtual-<id>`, and sets `merge.anygit-virtual-<id>.driver` to `anygit merge-driver --virtual-base --format <id> -- %O %A %B %P %L`. The ids are `kicad_sch` and `ltspice`.
 
 ### Registry
 
@@ -109,11 +109,11 @@ New in-tree adapters leave `src/anygit/adapters/__init__.py` unchanged. Package 
 For each detected adapter and each of its patterns, and only when a matching file is present:
 
 ```text
+"/demo/amp.asc" diff=anygit-ltspice merge=anygit-ltspice
 *.kicad_sch diff=anygit-kicad_sch merge=anygit-kicad_sch
-demo/amp.asc diff=anygit-ltspice merge=anygit-ltspice
 ```
 
-KiCad uses the extension glob. LTspice does not. An `.asc` file is wired by its own path, and only after a header check. `init` decodes the sheet as UTF-16 when the bytes start with a UTF-16 BOM (`FF FE` or `FE FF`) or look like BOM-less UTF-16 LE, and otherwise as UTF-8, including a UTF-8 BOM. A leading U+FEFF is then skipped. The text must start with `Version 4` or contain `SYMATTR`. `init` never writes a repo-wide `*.asc` pattern. A PGP `KEYS.asc` fails that check and stays untouched. Symlinks and other non-regular files are skipped.
+KiCad uses the extension glob. LTspice does not. An `.asc` file is wired by a quoted, root-anchored path, and only after a header check. Glob characters in that path are escaped, so a nested copy of the same name does not match. `init` decodes the sheet as UTF-16 when the bytes start with a UTF-16 BOM (`FF FE` or `FE FF`) or look like BOM-less UTF-16 LE or UTF-16 BE, and otherwise as UTF-8, including a UTF-8 BOM. A leading U+FEFF is then skipped. The first line must be exactly `Version 4` or `Version 4.1`, or the file must contain `SYMATTR`. `Version 40` does not match. `init` never writes a repo-wide `*.asc` pattern. A PGP `KEYS.asc` fails that check and stays untouched. Symlinks and other non-regular files are skipped.
 
 Local config for KiCad, with the same shape for `ltspice`:
 
@@ -121,14 +121,14 @@ Local config for KiCad, with the same shape for `ltspice`:
 git config --local diff.anygit-kicad_sch.textconv "anygit textconv --"
 git config --local diff.anygit-kicad_sch.cachetextconv true
 git config --local merge.anygit-kicad_sch.name "Anygit kicad_sch merge"
-git config --local merge.anygit-kicad_sch.driver "anygit merge-driver --format kicad_sch -- %O %A %B %P"
+git config --local merge.anygit-kicad_sch.driver "anygit merge-driver --format kicad_sch -- %O %A %B %P %L"
 git config --local merge.anygit-kicad_sch.recursive anygit-virtual-kicad_sch
 git config --local merge.anygit-virtual-kicad_sch.driver "anygit merge-driver --virtual-base --format kicad_sch -- %O %A %B %P %L"
 ```
 
 `ltspice` uses the same two keys, with id `ltspice`: `merge.anygit-ltspice.recursive` is `anygit-virtual-ltspice`, and that driver's command is `anygit merge-driver --virtual-base --format ltspice -- %O %A %B %P %L`.
 
-If `merge.anygit-<id>.recursive` is already `binary` or `anygit-<id>`, `init` replaces it with `anygit-virtual-<id>` and prints a notice on stderr. Any other value is left alone. A repository initialized before this driver should run `anygit init` again.
+If `merge.anygit-<id>.recursive` is already `binary` or `anygit-<id>`, `init` replaces it with `anygit-virtual-<id>` and prints a notice on stderr, for example `anygit: migrated merge.anygit-kicad_sch.recursive from binary to anygit-virtual-kicad_sch`. Any other value is left alone. A repository initialized before this driver should run `anygit init` again. Existing recursive entries are still upgraded when the scan finds no matching files.
 
 LTspice symbols have no uuids. A simultaneous rename, move, and attribute edit cannot always be detected.
 
@@ -136,11 +136,16 @@ When no format adapter is installed, `init` still succeeds. `.gitattributes` sta
 
 ### textconv layout
 
-One component per line. Keys are sorted, fields inside a line are sorted, the encoding is UTF-8, and the output ends with a newline:
+One component per line. Keys are sorted, fields inside a line are sorted, spaces and `=` in keys and values are escaped, the encoding is UTF-8, and the output ends with a newline. A final `unmodeled` line is the SHA-256 of the file bytes, so a change the adapter does not model still appears in `git diff`.
+
+`anygit textconv tests/fixtures/ltspice/base.asc` prints:
 
 ```text
-R12 footprint=Resistor_SMD:R_0805_2012Metric tolerance=1% value=10k
+R12 tolerance=1% value=10k
+unmodeled ef8cab3577e15e2c214c5224e6f117deb216f25f2e85bfad88da9a09b74585d9
 ```
+
+`anygit textconv tests/fixtures/kicad/base.kicad_sch` uses the symbol uuid as the key and includes `reference=R12`.
 
 ### Semantic diff lines
 
@@ -180,7 +185,7 @@ On conflict the driver writes `CURRENT` with diff3 markers from `git merge-file 
 >>>>>>> theirs
 ```
 
-The conflicted file does not keep only the `ours` side. Stderr still lists one line per semantic conflict, sorted. A file that contains a NUL byte is treated as binary. UTF-16 text contains NUL bytes, so a UTF-16 conflict keeps `ours`, writes no markers, and exits 1. An I/O error or a `git merge-file` failure exits 129 and leaves `CURRENT` unchanged.
+The conflicted file does not keep only the `ours` side. Stderr still lists one line per semantic conflict, sorted. Marker width is `%L`, default 7. Bytes that still contain a NUL after decoding keep `ours`, write no markers, and exit 1. An I/O error or a `git merge-file` failure exits 129 and leaves `CURRENT` unchanged, unless `--virtual-base` is set, in which case the driver tries to mark the base as unresolved.
 
 ```text
 anygit conflict: {pathname}
@@ -199,7 +204,7 @@ Git calls the driver for a path when both sides changed that file relative to th
 
 `.gitattributes` can name `merge=anygit-<id>` before the driver command exists. A fresh clone has the attribute file and does not have the local config until `anygit init`. Until then Git uses its built-in line merge for that path.
 
-On a conflict the driver exits 1 and Git marks the path conflicted. The working-tree file contains the diff3 markers, except for a binary or UTF-16 file, which keeps `ours`. Phase 1 installs no clean or smudge filter. The blob that is committed is the file that gets staged after the merge. Exit 129 is a driver failure, not a conflict, and it does not replace `CURRENT`.
+On a conflict the driver exits 1 and Git marks the path conflicted. The working-tree file contains the diff3 markers, except when the decoded bytes still contain a NUL, which keeps `ours`. Phase 1 installs no clean or smudge filter. The blob that is committed is the file that gets staged after the merge. Exit 129 is a driver failure, not a conflict. It does not replace `CURRENT`, except when `--virtual-base` is set and the driver marks that base unresolved.
 
 Nested merges use the virtual driver named by `merge.anygit-<id>.recursive`. LTspice has no uuids, so a simultaneous rename, move, and attribute edit cannot always be detected.
 
@@ -213,7 +218,7 @@ Three shared scenarios define the adapter bar:
 
 **KiCad (`.kicad_sch`).** An s-expression schematic. `parse` reads each `symbol`. The component key is the symbol `uuid`. `property` entries `Reference`, `Value`, and `Footprint` become fields `reference`, `value`, and `footprint`. `render` returns a schematic that `parse` can read again. When `original` bytes are provided, unrelated s-expression content is preserved. Changing only the uuid is a different symbol, not a no-op.
 
-**LTspice (`.asc`).** A text sheet. A component is a `SYMBOL` line plus the following `SYMATTR` lines until the next `SYMBOL`, `WIRE`, `FLAG`, or `TEXT`. `SYMATTR InstName` is the key. `SYMATTR Value` is field `value`. A tolerance `SYMATTR` (`SpiceLine` or `Tol`) is field `tolerance`. `render` emits Version 4 text that `parse` accepts.
+**LTspice (`.asc`).** A text sheet. A component is a `SYMBOL` line plus the following `SYMATTR` lines until the next `SYMBOL`, `WIRE`, `FLAG`, or `TEXT`. `SYMATTR InstName` is the key. `SYMATTR Value` is field `value`. A tolerance `SYMATTR` (`SpiceLine` or `Tol`) is field `tolerance`. `render` emits text that `parse` accepts. A merge keeps the encoding, BOM, and line endings of ours.
 
 ## Adapter interface
 
@@ -334,15 +339,15 @@ Authors who need a custom merge replace the skeleton with a tier-c `Adapter` (`r
 anygit test-adapter <name>
 ```
 
-Runs conformance on `tests/fixtures/<name>/`. Each fixture is one file whose stem is:
+Runs conformance on `tests/fixtures/<name>/`. `kicad_sch` also looks in `tests/fixtures/kicad`. Each role uses the canonical stem when that file exists, otherwise a built-in descriptive name:
 
-| Stem | Contents |
-| --- | --- |
-| `base` | Component `R12`, value `10k`. |
-| `ours` | `R12` value `4.7k`. Other highlight fields unchanged. |
-| `theirs` | `R12` value still `10k`. One other field changed. |
-| `conflict_ours` | `R12` value `4.7k`. |
-| `conflict_theirs` | `R12` value `1k`. |
+| Role | Stems | Contents |
+| --- | --- | --- |
+| `base` | `base` | Component `R12`, value `10k`. |
+| `ours` | `ours`, `r12_value_4k7` | `R12` value `4.7k`. Other highlight fields unchanged. |
+| `theirs` | `theirs`, `r12_footprint_0603`, `r12_tolerance_5` | `R12` value still `10k`. One other field changed. |
+| `conflict_ours` | `conflict_ours`, `r12_value_4k7` | `R12` value `4.7k`. |
+| `conflict_theirs` | `conflict_theirs`, `r12_value_1k` | `R12` value `1k`. |
 
 The extension may vary. Two files with the same stem are an error. The checks are:
 
@@ -372,7 +377,7 @@ Anygit writes one UTF-8 JSON object to the executable's stdin and reads one UTF-
 
 `before`, `after`, `base`, `ours`, and `theirs` use the same document object as `parse`. Null field values on changes and conflicts are JSON `null`. `original_b64` is sent only when the caller has original bytes.
 
-The process must exit 0. `version` must be the integer 1 and `ok` must be a boolean. `data_b64` is standard base64, decoded with validation (`validate=True`), so a non-alphabet character or bad padding is an error. Missing required fields, a non-zero exit, a different version, or more than 8 MiB of output is an error. Stdout and stderr are each capped at 8 MiB (`8 * 1024 * 1024` bytes). The whole exchange, including waiting for the process to exit, is limited to 30 seconds. A non-zero exit is reported before the body is parsed. Empty stdout, non-UTF-8 output, and a JSON value that is not an object are errors.
+The process must exit 0. `version` must be the integer 1 and `ok` must be a boolean. `data_b64` is standard base64, decoded with validation (`validate=True`), so a non-alphabet character or bad padding is an error. Missing required fields, a repeated JSON key, a non-zero exit, a different version, or more than 8 MiB of output is an error. Stdout and stderr are each capped at 8 MiB (`8 * 1024 * 1024` bytes). The whole exchange, including waiting for the process to exit, is limited to 30 seconds. A non-zero exit is reported before the body is parsed. Empty stdout, non-UTF-8 output, a JSON value that is not an object, and a duplicate key are errors.
 
 Required response fields:
 
@@ -460,6 +465,14 @@ Then:
 4. Open a pull request under the Apache License 2.0 with a Developer Certificate of Origin sign-off (`git commit -s`).
 
 Do not edit `src/anygit/adapters/__init__.py`. Do not vendor a vendor SDK, DLL, header, or proprietary library. The short checklist for a domain engineer is [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+## Known limitations
+
+- After upgrading Anygit, rerun `anygit init` to replace an old `recursive=binary` setting.
+- KiCad items without a uuid (`bus_alias`, `title_block`, `sheet_instances`) are only partly checked.
+- KiCad may over-conflict, with whole-file markers and no data loss, on different cells of one table, on a reference clash plus an edit of another symbol, and when a wire or other non-symbol item is deleted on one side and moved or edited on the other.
+- LTspice has no uuids, so a simultaneous rename, move, and edit can slip through. LTspice merges keep ours' line endings.
+- Criss-cross histories with three or more merge bases need a manual merge. When two merge bases conflict, both must yield the same verified result. A nested unresolved virtual base is not merged automatically.
 
 ## Roadmap
 
