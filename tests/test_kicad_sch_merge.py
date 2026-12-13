@@ -6,6 +6,7 @@ import pytest
 
 from anygit.adapter import MergeResult
 from anygit.adapters.kicad_sch import ADAPTER
+from anygit.cli import _merge_bytes
 
 FIRST = "11111111-1111-1111-1111-111111111111"
 SECOND = "22222222-2222-2222-2222-222222222222"
@@ -67,9 +68,16 @@ def test_duplicate_references_round_trip_and_merge_independently(ref: str) -> No
     assert ref in change.key and SECOND in change.key
 
 
-def test_concurrent_additions_with_same_reference_keep_both_blocks() -> None:
+def test_concurrent_additions_with_same_assigned_reference_conflict() -> None:
     first = _symbol(FIRST, "R1")
     second = _symbol(SECOND, "R1").replace(b"(at 5", b"(at 15")
+    result = _merge(_sheet(LIBRARY), _sheet(LIBRARY, first), _sheet(LIBRARY, second))
+    assert result.conflicts
+
+
+def test_concurrent_unannotated_additions_keep_both_blocks() -> None:
+    first = _symbol(FIRST, "R?")
+    second = _symbol(SECOND, "R?").replace(b"(at 5", b"(at 15")
     ours = _sheet(LIBRARY, first)
     result = _merge(_sheet(LIBRARY), ours, _sheet(LIBRARY, second))
     assert not result.conflicts
@@ -159,24 +167,30 @@ def test_unavailable_or_incompatible_library_conflicts(reason: str) -> None:
         b'(sheet (at 0 0) (size 10 10))',
     ],
 )
-def test_unmodeled_items_require_conflict(extra: bytes) -> None:
+def test_unmodeled_items_use_text_merge(extra: bytes) -> None:
     symbol = _symbol(FIRST, "R1")
-    base = _sheet(LIBRARY, symbol)
+    # Keep the insertion separate from the value edit in Git's line merge.
+    base = _sheet(LIBRARY, symbol, b'(paper "A4")')
     ours = base.replace(b"10k", b"1k")
-    theirs = _sheet(LIBRARY, symbol, extra)
+    theirs = _sheet(LIBRARY, symbol, b'(paper "A4")', extra)
     result = _merge(base, ours, theirs)
-    assert result.conflicts
-    assert ADAPTER.render(result.document, original=ours) == ours
+    assert not result.conflicts
+    assert result.document.components == ADAPTER.parse(ours).components
+    assert ADAPTER.unmodeled_changes(base, theirs)
+    data, status = _merge_bytes(ADAPTER, "test.kicad_sch", base, ours, theirs)
+    assert status == 0
+    assert data == theirs.replace(b"10k", b"1k")
     # In the reverse direction our template already contains the item.
     reverse = _merge(base, theirs, ours)
     assert not reverse.conflicts
     assert ADAPTER.render(reverse.document, original=theirs) == theirs.replace(b"10k", b"1k")
 
 
-def test_standalone_library_edit_conflicts() -> None:
+def test_standalone_library_edit_uses_text_merge() -> None:
     base = _sheet(LIBRARY)
     theirs = _sheet(LIBRARY[:-1] + b" " + CAPACITOR + b")")
-    assert _merge(base, base, theirs).conflicts
+    assert ADAPTER.unmodeled_changes(base, theirs)
+    assert not _merge(base, base, theirs).conflicts
 
 
 def test_symbol_metadata_survives_independent_field_edit() -> None:
@@ -202,6 +216,8 @@ def test_incompatible_symbol_metadata_conflicts() -> None:
     base = _sheet(LIBRARY, _symbol(FIRST, "R1"))
     ours = base.replace(b"(at 5", b"(at 15")
     theirs = base.replace(b"(at 5", b"(at 25")
-    result = _merge(base, ours, theirs)
-    assert result.conflicts
-    assert ADAPTER.render(result.document, original=ours) == ours
+    assert not _merge(base, ours, theirs).conflicts
+    data, status = _merge_bytes(ADAPTER, "test.kicad_sch", base, ours, theirs)
+    assert status == 1
+    assert b"<<<<<<< ours" in data and b">>>>>>> theirs" in data
+    assert b"(at 15" in data and b"(at 25" in data

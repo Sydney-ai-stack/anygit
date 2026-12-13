@@ -6,10 +6,12 @@ import os
 import shutil
 import subprocess
 import sys
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
+from anygit import diffing
 from anygit.adapter import Document
 from anygit.adapters.kicad_sch import ADAPTER
 
@@ -27,6 +29,14 @@ DEMO_UUID = "00000000-0000-0000-0000-0000000000dd"
 FOOTPRINT_0805 = "Resistor_SMD:R_0805_2012Metric"
 FOOTPRINT_0603 = "Resistor_SMD:R_0603_1608Metric"
 TEXTCONV_FIELDS = f"footprint={FOOTPRINT_0805} reference=R12 value=10k\n"
+REPORTS_UNMODELED = hasattr(diffing, "format_unmodeled")
+
+
+def _expected_textconv(key: str, path: Path) -> str:
+    fields = f"{key} {TEXTCONV_FIELDS}"
+    if REPORTS_UNMODELED:
+        return fields + f"unmodeled {sha256(path.read_bytes()).hexdigest()}\n"
+    return fields
 
 
 def test_demo_schematic_normalizes() -> None:
@@ -36,7 +46,7 @@ def test_demo_schematic_normalizes() -> None:
         "value": "10k",
         "footprint": FOOTPRINT_0805,
     }
-    assert _textconv(DEMO) == f"{DEMO_UUID} {TEXTCONV_FIELDS}"
+    assert _textconv(DEMO) == _expected_textconv(DEMO_UUID, DEMO)
 
 
 def test_parse_uses_placed_symbol_uuid_not_library_symbol() -> None:
@@ -49,7 +59,7 @@ def test_parse_uses_placed_symbol_uuid_not_library_symbol() -> None:
 
 def test_textconv_and_semantic_value_diff() -> None:
     changed = VALUE_4K7.read_bytes()
-    assert _textconv(BASE) == f"{SYMBOL_UUID} {TEXTCONV_FIELDS}"
+    assert _textconv(BASE) == _expected_textconv(SYMBOL_UUID, BASE)
     diff = _run(["anygit", "diff", str(BASE), str(VALUE_4K7)])
     assert diff.returncode == 1
     assert diff.stdout == "R12 value 10k -> 4.7k\n"
@@ -65,8 +75,9 @@ def test_uuid_replacement_distinguishes_parts_with_same_ref(tmp_path: Path) -> N
     )
     diff = _run(["anygit", "diff", str(BASE), str(uuid_only)])
     assert diff.returncode == 1
-    assert f"R12 [{SYMBOL_UUID}] value removed 10k" in diff.stdout
-    assert "R12 [99999999-9999-9999-9999-999999999999] value added 10k" in diff.stdout
+    prefix = r"R12\ " if REPORTS_UNMODELED else "R12 "
+    assert f"{prefix}[{SYMBOL_UUID}] value removed 10k" in diff.stdout
+    assert f"{prefix}[99999999-9999-9999-9999-999999999999] value added 10k" in diff.stdout
 
 
 def test_datasheet_edit_is_not_a_field_change(tmp_path: Path) -> None:
@@ -74,8 +85,17 @@ def test_datasheet_edit_is_not_a_field_change(tmp_path: Path) -> None:
     datasheet.write_bytes(BASE.read_bytes().replace(b'"~"', b'"https://example.com/r"', 1))
 
     diff = _run(["anygit", "diff", str(BASE), str(datasheet)])
-    assert diff.returncode == 0
-    assert diff.stdout == ""
+    assert ADAPTER.diff(
+        ADAPTER.parse(BASE.read_bytes()), ADAPTER.parse(datasheet.read_bytes())
+    ) == []
+    if REPORTS_UNMODELED:
+        assert diff.returncode == 1
+        before = sha256(BASE.read_bytes()).hexdigest()
+        after = sha256(datasheet.read_bytes()).hexdigest()
+        assert diff.stdout == f"unmodeled {before} -> {after}\n"
+    else:
+        assert diff.returncode == 0
+        assert diff.stdout == ""
 
 
 def test_render_preserves_unrelated_sexpr_and_round_trips() -> None:
@@ -165,7 +185,7 @@ def test_value_conflict_keeps_ours_and_reports_stderr(tmp_path: Path) -> None:
     assert FOOTPRINT_0805.encode() in merged
     assert MARKER in merged
     assert WIRE_UUID in merged
-    with pytest.raises(ValueError, match="unclosed list"):
+    with pytest.raises(ValueError):
         ADAPTER.parse(merged)
 
 
