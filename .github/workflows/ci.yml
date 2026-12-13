@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Test
+        run: pytest
+      - name: Built-in adapter conformance
+        run: |
+          python3 - <<'PY'
+          import importlib.util
+          import subprocess
+          import sys
+
+          skipped = []
+          for name in ("kicad_sch", "ltspice"):
+              if importlib.util.find_spec(f"anygit.adapters.{name}") is None:
+                  skipped.append(name)
+                  continue
+              result = subprocess.run(["anygit", "test-adapter", name])
+              if result.returncode != 0:
+                  sys.exit(result.returncode)
+          if skipped:
+              print("skipped (not in this tree): " + ", ".join(skipped))
+          PY
+
+  dco:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      - name: Check DCO sign-off
+        run: python3 .github/scripts/check_dco.py
