@@ -45,6 +45,8 @@ git merge
 
 `anygit init` wires each LTspice sheet by its own path. The sheet is decoded as UTF-16 when it has a UTF-16 BOM or looks like UTF-16 LE, and otherwise as UTF-8, including a UTF-8 BOM. It counts when the text starts with `Version 4` or contains `SYMATTR`. There is no `*.asc` pattern. A PGP `KEYS.asc` stays untouched.
 
+For `kicad_sch` and `ltspice`, `init` sets `merge.anygit-<id>.recursive` to `anygit-virtual-<id>`. The virtual driver command is `anygit merge-driver --virtual-base --format <id> -- %O %A %B %P %L`. An old `recursive` value of `binary` or `anygit-<id>` is replaced, and `init` prints a notice on stderr. A value you set yourself is left alone. Run `anygit init` again in a repository that was initialized earlier. LTspice symbols have no uuids, so a simultaneous rename, move, and attribute edit cannot always be detected.
+
 ## What stays in your hands
 
 - Git remains the interface: the `git` CLI, GitHub, GitLab, and VS Code.
@@ -125,6 +127,8 @@ git merge
 在已经运行过 `anygit init` 的克隆里，`git merge` 会调用合并驱动。GitHub 的合并按钮不会。GitHub 服务器上的合并不运行自定义合并驱动。请在本地合并，再推送。
 
 `anygit init` 按路径接入每一份 LTspice 图纸。带 UTF-16 BOM 或看起来像 UTF-16 LE 的文件按 UTF-16 解码，其余按 UTF-8 解码（含 UTF-8 BOM）。文本以 `Version 4` 开头或包含 `SYMATTR` 才算数。不会写入 `*.asc` 通配。PGP 的 `KEYS.asc` 保持不动。
+
+对于 `kicad_sch` 和 `ltspice`，`init` 把 `merge.anygit-<id>.recursive` 设为 `anygit-virtual-<id>`。虚拟驱动的命令是 `anygit merge-driver --virtual-base --format <id> -- %O %A %B %P %L`。旧的 `recursive` 值如果是 `binary` 或 `anygit-<id>`，会被替换，并且 `init` 会在 stderr 上给出提示。你自己设置的其他值会保留。已经初始化过的仓库应再运行一次 `anygit init`。LTspice 符号没有 uuid，因此同时发生的重命名、移动和属性修改不一定总能被识别。
 
 ### 仍由你掌握的部分
 

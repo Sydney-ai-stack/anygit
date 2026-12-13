@@ -92,7 +92,7 @@ git diff / git merge
 | `anygit new-adapter NAME` | Write a skeleton module, a test, and `tests/fixtures/<name>/`. |
 | `anygit test-adapter NAME` | Run conformance on that adapter's fixtures. Exit non-zero on failure. |
 
-Git appends the path after `--`, so the configured textconv command is `anygit textconv --`. The merge driver is `anygit merge-driver --format <id> -- %O %A %B %P`. `merge.anygit-<id>.recursive` is set to `anygit-<id>`.
+Git appends the path after `--`, so the configured textconv command is `anygit textconv --`. The merge driver is `anygit merge-driver --format <id> -- %O %A %B %P`. `anygit init` sets `merge.anygit-<id>.recursive` to `anygit-virtual-<id>`, and sets `merge.anygit-virtual-<id>.driver` to `anygit merge-driver --virtual-base --format <id> -- %O %A %B %P %L`. The ids are `kicad_sch` and `ltspice`.
 
 ### Registry
 
@@ -120,8 +120,15 @@ git config --local diff.anygit-kicad_sch.textconv "anygit textconv --"
 git config --local diff.anygit-kicad_sch.cachetextconv true
 git config --local merge.anygit-kicad_sch.name "Anygit kicad_sch merge"
 git config --local merge.anygit-kicad_sch.driver "anygit merge-driver --format kicad_sch -- %O %A %B %P"
-git config --local merge.anygit-kicad_sch.recursive anygit-kicad_sch
+git config --local merge.anygit-kicad_sch.recursive anygit-virtual-kicad_sch
+git config --local merge.anygit-virtual-kicad_sch.driver "anygit merge-driver --virtual-base --format kicad_sch -- %O %A %B %P %L"
 ```
+
+`ltspice` uses the same two keys, with id `ltspice`: `merge.anygit-ltspice.recursive` is `anygit-virtual-ltspice`, and that driver's command is `anygit merge-driver --virtual-base --format ltspice -- %O %A %B %P %L`.
+
+If `merge.anygit-<id>.recursive` is already `binary` or `anygit-<id>`, `init` replaces it with `anygit-virtual-<id>` and prints a notice on stderr. Any other value is left alone. A repository initialized before this driver should run `anygit init` again.
+
+LTspice symbols have no uuids. A simultaneous rename, move, and attribute edit cannot always be detected.
 
 When no format adapter is installed, `init` still succeeds. `.gitattributes` stays absent, or it contains no Anygit lines.
 
@@ -191,6 +198,8 @@ Git calls the driver for a path when both sides changed that file relative to th
 `.gitattributes` can name `merge=anygit-<id>` before the driver command exists. A fresh clone has the attribute file and does not have the local config until `anygit init`. Until then Git uses its built-in line merge for that path.
 
 On a conflict the driver exits 1 and Git marks the path conflicted. The working-tree file contains the diff3 markers, except for a binary or UTF-16 file, which keeps `ours`. Phase 1 installs no clean or smudge filter. The blob that is committed is the file that gets staged after the merge. Exit 129 is a driver failure, not a conflict, and it does not replace `CURRENT`.
+
+Nested merges use the virtual driver named by `merge.anygit-<id>.recursive`. LTspice has no uuids, so a simultaneous rename, move, and attribute edit cannot always be detected.
 
 ### Phase 1 format behavior
 

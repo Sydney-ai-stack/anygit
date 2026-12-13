@@ -55,6 +55,8 @@ Every file under `tests/fixtures/` except `PROVENANCE.md` has a row. Add the row
 
 Leave `src/anygit/adapters/__init__.py` unchanged. `anygit.registry` imports every public submodule and registers `ADAPTER`.
 
+`anygit init` writes `merge.anygit-<id>.recursive` as `anygit-virtual-<id>` for `kicad_sch` and `ltspice`. It writes `merge.anygit-virtual-<id>.driver` as `anygit merge-driver --virtual-base --format <id> -- %O %A %B %P %L`. An old value of `binary` or `anygit-<id>` is replaced, with a notice on stderr. A user-set value is left alone. Existing repositories should run `anygit init` again. LTspice has no uuids, so a simultaneous rename, move, and attribute edit cannot always be detected.
+
 `render` returns bytes that `parse` accepts. When `original` is provided, keep the syntax the adapter does not model. The dataclasses, textconv layout, diff lines, and conflict stderr format are in [docs/DESIGN.md](docs/DESIGN.md#adapter-interface).
 
 ## Tests
