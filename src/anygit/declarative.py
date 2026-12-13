@@ -27,6 +27,7 @@ one XML document and uses the XML rules.
 
 from __future__ import annotations
 
+import codecs
 import configparser
 import io
 import json
@@ -69,9 +70,46 @@ class DeclarativeAdapter(Adapter):
         parser = _PARSERS[self.spec.container]
         return parser(data, self.spec)
 
+    def identity_blocks(self, data: bytes) -> dict[str, bytes] | None:
+        if self.spec.container != "json":
+            return None
+        try:
+            return _json_blocks(data, self.spec)
+        except RecursionError as exc:
+            raise ValueError(f"{self.id}: JSON nested too deeply") from exc
+
+    def validate_merge(
+        self, base: bytes, ours: bytes, theirs: bytes, merged: bytes, side: int | None
+    ) -> bool:
+        if self.spec.container == "json":
+            return _json_merge_matches(self.spec, base, ours, theirs, merged, side)
+        if self.spec.container in {"xml", "ini"}:
+            return _stable_identities(self, base, ours, theirs, merged)
+        return True
+
     def unmodeled_changes(self, base_bytes: bytes, side_bytes: bytes) -> bool:
         """Treat every edit as unsafe for semantic writeback."""
         return base_bytes != side_bytes
+
+    def decode_text(self, data: bytes) -> str | None:
+        if self.spec.container != "xml":
+            return None
+        codec, bom = _xml_encoding(data)
+        return data[len(bom):].decode(codec)
+
+    def encode_text(self, text: str, like: bytes) -> bytes:
+        if self.spec.container != "xml":
+            return super().encode_text(text, like)
+        codec, bom = _xml_encoding(like)
+        original = like[len(bom):].decode(codec)
+        if "\r\n" in original and "\n" not in original.replace("\r\n", ""):
+            text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+        # The declaration itself may have come from the other branch.
+        # Keep byte order and BOM for wide encodings. The round-trip and
+        # XML parser checks reject incompatible declarations in that case.
+        if not bom and not codec.startswith("utf-16"):
+            codec, _ = _xml_encoding(text.encode("utf-8"))
+        return bom + text.encode(codec)
 
     def render(self, document: Document, original: bytes | None = None) -> bytes:
         """Create a new file, or return unchanged source bytes verbatim."""
@@ -258,6 +296,94 @@ def _parse_json(data: bytes, spec: Spec) -> Document:
     return document
 
 
+def _json_blocks(data: bytes, spec: Spec) -> dict[str, bytes]:
+    """Return exact object spans, including fields outside the projection."""
+    # Validate the entire input first, including duplicate keys and identities.
+    # raw_decode then gives the source offsets without reserializing objects.
+    document = _parse_json(data, spec)
+    text = data.decode("utf-8")
+    decoder = json.JSONDecoder()
+
+    def next_token(pos: int) -> int:
+        while text[pos] in " \t\r\n,:":
+            pos += 1
+        return pos
+
+    pos = next_token(0)
+    if text[pos] == "{":
+        # Skip unrelated top-level members, even if they contain other arrays.
+        pos += 1
+        while True:
+            name, pos = decoder.raw_decode(text, next_token(pos))
+            pos = next_token(pos)
+            if name == spec.entity:
+                break
+            _, pos = decoder.raw_decode(text, pos)
+
+    pos += 1  # Opening bracket of the entity array.
+    blocks = {}
+    for key in document.components:  # parse order is array order
+        start = next_token(pos)
+        _, pos = decoder.raw_decode(text, start)
+        blocks[key] = text[start:pos].encode("utf-8")
+    return blocks
+
+
+def _json_merge_matches(
+    spec: Spec, base: bytes, ours: bytes, theirs: bytes, merged: bytes, side: int | None
+) -> bool:
+    """Check every JSON member by path, independently of the line alignment."""
+    missing = object()  # A deleted member differs from a JSON null.
+
+    def number(token: str) -> tuple[str]:
+        # Keep exact numbers distinct from booleans (True == 1 in Python)
+        # and from each other even when float conversion would lose precision.
+        return (token,)
+
+    def tree(data: bytes) -> object:
+        if not data:
+            return missing
+        payload = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_json_object,
+            parse_int=number,
+            parse_float=number,
+            parse_constant=number,
+        )
+        if isinstance(payload, dict):
+            nodes = payload.pop(spec.entity)
+            metadata = payload
+        else:
+            nodes = payload
+            metadata = None
+        # The entity array has known identities. Track its order separately
+        # so an edit follows its entity even when the other side moves it.
+        entities = {node[spec.identity]: node for node in nodes}
+        return {"metadata": metadata, "entities": entities, "order": list(entities)}
+
+    def matches(old: object, left: object, right: object, actual: object) -> bool:
+        if left == right or right == old:
+            return actual == left
+        if left == old:
+            return actual == right
+        if (
+            isinstance(old, dict)
+            and isinstance(left, dict)
+            and isinstance(right, dict)
+            and isinstance(actual, dict)
+        ):
+            versions = old, left, right, actual
+            return all(
+                matches(*(value.get(key, missing) for value in versions))
+                for key in old.keys() | left.keys() | right.keys() | actual.keys()
+            )
+        # Other arrays have no stable identities. Never infer their changes
+        # by position when both sides edited them.
+        return side is not None and actual == (left, right)[side]
+
+    return matches(tree(base), tree(ours), tree(theirs), tree(merged))
+
+
 def _render_json(document: Document, spec: Spec) -> bytes:
     items: list[dict[str, str]] = []
     for key in sorted(document.components):
@@ -267,6 +393,92 @@ def _render_json(document: Document, spec: Spec) -> bytes:
         items.append(item)
     text = json.dumps({spec.entity: items}, indent=2, ensure_ascii=False) + "\n"
     return text.encode("utf-8")
+
+
+def _stable_identities(
+    adapter: DeclarativeAdapter, base: bytes, ours: bytes, theirs: bytes, merged: bytes
+) -> bool:
+    """Preserve component order and verify XML additions beyond highlighted fields."""
+    if not base:
+        return False
+    inputs = base, ours, theirs, merged
+    orders = [adapter.parse(data).components for data in inputs]
+    before, left, right, actual = orders
+    if list(before) == list(left) == list(right) == list(actual):
+        return True
+    if adapter.spec.container != "xml":
+        return False
+
+    from anygit.cli import _merge_lines
+
+    # Each branch may insert components. Never accept a reorder, rename
+    # or deletion, even if Git preserved every highlighted field.
+    for branch in (left, right):
+        if [key for key in branch if key in before] != list(before):
+            return False
+        if [key for key in actual if key in branch] != list(branch):
+            return False
+
+    # Git can align an existing component's hidden lines with an insertion.
+    # Compare complete elements by identity, retaining comments and
+    # processing instructions but ignoring indentation between siblings.
+    def elements(data: bytes, order: dict[str, dict[str, str]]) -> dict[str, bytes]:
+        parser = ElementTree.XMLParser(
+            target=ElementTree.TreeBuilder(insert_comments=True, insert_pis=True)
+        )
+        root = ElementTree.fromstring(data, parser=parser)
+        blocks = {}
+        for key, node in zip(order, root.iter(adapter.spec.entity), strict=True):
+            if node.tail and node.tail.isspace():
+                node.tail = None
+            blocks[key] = ElementTree.tostring(node, encoding="utf-8")
+        return blocks
+
+    old, a, b, result = (elements(data, order) for data, order in zip(inputs, orders))
+    expected = {}
+    for key in a.keys() | b.keys():
+        if a.get(key) == b.get(key) or b.get(key) == old.get(key):
+            expected[key] = a[key]
+        elif a.get(key) == old.get(key):
+            expected[key] = b[key]
+        else:
+            if key not in old:  # Different additions have no common element.
+                return False
+            element = _merge_lines(old[key], a[key], b[key])
+            if element is None:
+                return False
+            expected[key] = element
+    return result == expected
+
+
+def _xml_encoding(data: bytes) -> tuple[str, bytes]:
+    """Read each XML source in its own encoding before combining lines."""
+    for codec, bom in (
+        ("utf-16-le", codecs.BOM_UTF16_LE),
+        ("utf-16-be", codecs.BOM_UTF16_BE),
+    ):
+        if data.startswith(bom):
+            return codec, bom
+    if b"\0" in data[:2]:
+        return ("utf-16-be" if data.startswith(b"\0") else "utf-16-le"), b""
+
+    bom = codecs.BOM_UTF8 if data.startswith(codecs.BOM_UTF8) else b""
+    declaration = re.match(
+        br"""<\?xml\s+[^?]*?\bencoding\s*=\s*["']([A-Za-z][\w.-]*)["']""",
+        data[len(bom):],
+    )
+    if not declaration:
+        return "utf-8", bom
+    name = declaration[1].decode("ascii")
+    try:
+        codec = codecs.lookup(name).name
+    except LookupError as exc:
+        raise ValueError(f"unknown XML encoding {name}") from exc
+    if (bom and codec != "utf-8") or not (
+        codec in {"utf-8", "ascii"} or codec.startswith(("iso8859-", "cp125"))
+    ):
+        raise ValueError(f"unsupported XML encoding {name}")
+    return codec, bom
 
 
 def _parse_xml(data: bytes, spec: Spec) -> Document:

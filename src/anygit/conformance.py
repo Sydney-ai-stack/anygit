@@ -1,20 +1,25 @@
 """Conformance checks for ``anygit test-adapter``.
 
-Fixtures live in ``tests/fixtures/<adapter-id>/`` and use these file stems:
+Fixtures live in ``tests/fixtures/<adapter-id>/``. ``kicad_sch`` also looks
+in ``tests/fixtures/kicad``. Each role uses the canonical stem when that
+file exists, otherwise a built-in descriptive name:
 
-* ``base``: component ``R12`` value ``10k``
-* ``ours``: ``R12`` value changed to ``4.7k``; other highlight fields unchanged
-* ``theirs``: ``R12`` value still ``10k``; one other field changed
-* ``conflict_ours``: ``R12`` value ``4.7k``
-* ``conflict_theirs``: ``R12`` value ``1k``
+* ``base``
+* ``ours`` or ``r12_value_4k7``: ``R12`` value ``4.7k``; other fields unchanged
+* ``theirs``, ``r12_footprint_0603``, or ``r12_tolerance_5``: value still ``10k``
+* ``conflict_ours`` or ``r12_value_4k7``
+* ``conflict_theirs`` or ``r12_value_1k``
 
-``anygit test-adapter <name>`` checks a lossless semantic round-trip, the
-diff line ``R12 value 10k -> 4.7k``, a clean three-way merge, and the real
-value conflict. It exits non-zero when any check fails.
+``base`` is component ``R12`` value ``10k``. ``anygit test-adapter <name>``
+checks a lossless semantic round-trip, the diff line ``R12 value 10k -> 4.7k``,
+a clean three-way merge, and the real value conflict. A renderer that mutates
+its document or rewrites bytes it does not model fails. The command exits
+non-zero when any check fails.
 """
 
 from __future__ import annotations
 
+import copy
 import re
 from pathlib import Path
 
@@ -23,6 +28,14 @@ from anygit.diffing import format_changes
 
 _REQUIRED = ("base", "ours", "theirs", "conflict_ours", "conflict_theirs")
 _ADAPTER_NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
+_DIRECTORY_ALIASES = {"kicad_sch": ("kicad_sch", "kicad")}
+_ROLE_STEMS = {
+    "base": ("base",),
+    "ours": ("ours", "r12_value_4k7"),
+    "theirs": ("theirs", "r12_footprint_0603", "r12_tolerance_5"),
+    "conflict_ours": ("conflict_ours", "r12_value_4k7"),
+    "conflict_theirs": ("conflict_theirs", "r12_value_1k"),
+}
 
 
 def require_adapter_name(name: str) -> str:
@@ -36,13 +49,15 @@ def fixtures_dir(name: str, start: Path | None = None) -> Path:
     """Return ``tests/fixtures/<name>`` by walking parents of ``start``."""
     require_adapter_name(name)
     origin = (start or Path.cwd()).resolve()
+    names = _DIRECTORY_ALIASES.get(name, (name,))
     for candidate in (origin, *origin.parents):
         root = (candidate / "tests" / "fixtures").resolve()
-        path = (root / name).resolve()
-        if path.parent != root:
-            raise ValueError("adapter name must be a lowercase identifier")
-        if path.is_dir():
-            return path
+        for dirname in names:
+            path = (root / dirname).resolve()
+            if path.parent != root:
+                raise ValueError("adapter name must be a lowercase identifier")
+            if path.is_dir():
+                return path
     raise FileNotFoundError(f"no tests/fixtures/{name} directory found from {origin}")
 
 
@@ -50,7 +65,7 @@ def check_adapter(adapter: Adapter, fixtures: Path) -> list[str]:
     """Return human-readable failures. An empty list means the adapter conforms."""
     errors: list[str] = []
     try:
-        files = {stem: _read_stem(fixtures, stem) for stem in _REQUIRED}
+        files = {stem: _read_role(fixtures, stem) for stem in _REQUIRED}
     except (OSError, FileNotFoundError, ValueError) as exc:
         return [str(exc)]
 
@@ -58,13 +73,29 @@ def check_adapter(adapter: Adapter, fixtures: Path) -> list[str]:
     for stem, data in files.items():
         try:
             document = adapter.parse(data)
+            snapshot = copy.deepcopy(document.components)
             rendered = adapter.render(document, original=data)
             again = adapter.parse(rendered)
         except (OSError, ValueError, UnicodeError, NotImplementedError) as exc:
             errors.append(f"{stem}: round-trip failed: {exc}")
             continue
-        if again.components != document.components:
+        failed = False
+        if document.components != snapshot:
+            errors.append(f"{stem}: render mutated the document")
+            failed = True
+        if again.components != snapshot:
             errors.append(f"{stem}: round-trip changed components")
+            failed = True
+        if (
+            not failed
+            and adapter.writes_merges
+            and rendered != data
+            and _unmodeled_residue(rendered, snapshot)
+            != _unmodeled_residue(data, snapshot)
+        ):
+            errors.append(f"{stem}: render changed unmodeled bytes")
+            failed = True
+        if failed:
             continue
         documents[stem] = document
 
@@ -185,14 +216,54 @@ def _serializer_round_trip(
     adapter: Adapter, result: MergeResult, original: bytes
 ) -> list[str]:
     """Fail when render writes something other than the merged document."""
+    snapshot = copy.deepcopy(result.document.components)
     try:
         rendered = adapter.render(result.document, original=original)
         parsed = adapter.parse(rendered)
     except (OSError, ValueError, UnicodeError, NotImplementedError) as exc:
         return [f"serializer failed: {exc}"]
-    if parsed.components != result.document.components:
+    if result.document.components != snapshot:
+        return ["render mutated the merged document"]
+    if parsed.components != snapshot:
         return ["serializer ignored the merged document"]
+    try:
+        original_components = adapter.parse(original).components
+    except (OSError, ValueError, UnicodeError, NotImplementedError):
+        original_components = snapshot
+    if _unmodeled_residue(rendered, snapshot) != _unmodeled_residue(
+        original, original_components
+    ):
+        return ["serializer changed unmodeled bytes"]
     return []
+
+
+def _unmodeled_residue(data: bytes, components: dict[str, dict[str, str]]) -> bytes:
+    """Bytes left after one copy of each modeled key and value is removed."""
+    needles: list[bytes] = []
+    for key, fields in components.items():
+        encoded_key = key.encode("utf-8")
+        if encoded_key:
+            needles.append(encoded_key)
+        for value in fields.values():
+            encoded = value.encode("utf-8")
+            if encoded:
+                needles.append(encoded)
+    needles.sort(key=len, reverse=True)
+    residue = data
+    for needle in needles:
+        residue = residue.replace(needle, b"", 1)
+    return residue
+
+
+def _read_role(directory: Path, role: str) -> bytes:
+    """Read the canonical stem, or a built-in descriptive alias."""
+    missing = FileNotFoundError(f"missing fixture {role} in {directory}")
+    for stem in _ROLE_STEMS[role]:
+        try:
+            return _read_stem(directory, stem)
+        except FileNotFoundError:
+            continue
+    raise missing
 
 
 def _read_stem(directory: Path, stem: str) -> bytes:
