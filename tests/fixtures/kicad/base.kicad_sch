@@ -1,0 +1,113 @@
+(kicad_sch
+  (version 20231120)
+  (generator "anygit")
+  (uuid "00000000-0000-0000-0000-000000000001")
+  (paper "A4")
+  (lib_symbols
+    (symbol "Device:R"
+      (property "Reference" "R"
+        (at 0 0 0)
+        (effects
+          (font
+            (size 1.27 1.27)
+          )
+        )
+      )
+      (property "Value" "R"
+        (at 0 0 0)
+        (effects
+          (font
+            (size 1.27 1.27)
+          )
+        )
+      )
+      (property "Footprint" ""
+        (at 0 0 0)
+        (effects
+          (font
+            (size 1.27 1.27)
+          )
+          (hide yes)
+        )
+      )
+    )
+  )
+  (text "marker"
+    (at 10 10 0)
+    (effects
+      (font
+        (size 1.27 1.27)
+      )
+    )
+    (uuid "22222222-2222-2222-2222-222222222222")
+  )
+  (wire
+    (pts
+      (xy 0 0)
+      (xy 10 0)
+    )
+    (stroke
+      (width 0)
+      (type default)
+    )
+    (uuid "33333333-3333-3333-3333-333333333333")
+  )
+  (symbol
+    (lib_id "Device:R")
+    (at 25.4 25.4 0)
+    (unit 1)
+    (exclude_from_sim no)
+    (in_bom yes)
+    (on_board yes)
+    (dnp no)
+    (uuid "44444444-4444-4444-4444-444444444444")
+    (property "Reference" "R12"
+      (at 25.4 22.86 0)
+      (effects
+        (font
+          (size 1.27 1.27)
+        )
+      )
+    )
+    (property "Value" "10k"
+      (at 25.4 27.94 0)
+      (effects
+        (font
+          (size 1.27 1.27)
+        )
+      )
+    )
+    (property "Footprint" "Resistor_SMD:R_0805_2012Metric"
+      (at 25.4 30.48 0)
+      (effects
+        (font
+          (size 1.27 1.27)
+        )
+        (hide yes)
+      )
+    )
+    (property "Datasheet" "~"
+      (at 25.4 0 0)
+      (effects
+        (font
+          (size 1.27 1.27)
+        )
+        (hide yes)
+      )
+    )
+    (pin "1"
+      (uuid "55555555-5555-5555-5555-555555555555")
+    )
+    (pin "2"
+      (uuid "66666666-6666-6666-6666-666666666666")
+    )
+    (instances
+      (project "demo"
+        (path "/"
+          (reference "R12")
+          (unit 1)
+        )
+      )
+    )
+  )
+)

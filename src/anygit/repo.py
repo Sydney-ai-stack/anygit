@@ -271,14 +271,24 @@ def _migrate_recursive_drivers(root: Path, wired: list[WiredAdapter]) -> None:
         # Respect a user's explicit choice even for a detected adapter.
         if previous not in (None, driver, "binary", target):
             continue
+        driver_key = f"merge.{target}.driver"
         if previous == target and ident not in detected:
-            continue
+            result = subprocess.run(
+                ["git", "config", "--local", "--get", driver_key],
+                cwd=root,
+                check=False,
+                capture_output=True,
+            )
+            if result.returncode == 0:
+                continue
+            if result.returncode != 1:
+                raise GitError(f"git config --local --get {driver_key} failed")
         git(
             root,
             [
                 "config",
                 "--local",
-                f"merge.{target}.driver",
+                driver_key,
                 f"anygit merge-driver --virtual-base --format {ident} -- %O %A %B %P %L",
             ],
         )

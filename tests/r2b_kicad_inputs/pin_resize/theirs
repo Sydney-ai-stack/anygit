@@ -1,0 +1,88 @@
+(kicad_sch
+  (version 20231120)
+  (generator "eeschema")
+  (uuid "00000000-0000-0000-0000-000000000001")
+  (paper "A4")
+  (lib_symbols
+    (symbol "Device:R"
+      (property "Reference" "R")
+      (property "Value" "R")
+    )
+  )
+  (wire
+    (pts (xy 80 55) (xy 100 55))
+    (stroke (width 0) (type default))
+    (uuid "dddddddd-0000-0000-0000-000000000001")
+  )
+  (wire
+    (pts (xy 120 65) (xy 140 65))
+    (stroke (width 0) (type default))
+    (uuid "dddddddd-0000-0000-0000-000000000002")
+  )
+  (sheet
+    (at 100 50)
+    (size 20 20)
+    (fields_autoplaced yes)
+    (stroke
+      (width 0.1524)
+      (type solid)
+    )
+    (fill
+      (color 0 0 0 0.0000)
+    )
+    (uuid "ffffffff-0000-0000-0000-000000000001")
+    (property "Sheetname" "Power"
+      (at 100 49 0)
+    )
+    (property "Sheetfile" "power.kicad_sch"
+      (at 100 71 0)
+    )
+    (pin "VIN" input
+      (at 100 55 180)
+      (effects (font (size 1.27 1.27)))
+      (uuid "eeeeeeee-0000-0000-0000-000000000001")
+    )
+    (pin "VOUT" output
+      (at 120 65 0)
+      (effects (font (size 1.27 1.27)))
+      (uuid "eeeeeeee-0000-0000-0000-000000000002")
+    )
+    (instances
+      (project "demo"
+        (path "/"
+          (page "2")
+        )
+      )
+    )
+  )
+  (symbol
+    (lib_id "Device:R")
+    (at 25.4 25.4 0)
+    (unit 1)
+    (exclude_from_sim no)
+    (in_bom yes)
+    (on_board yes)
+    (dnp no)
+    (uuid "44444444-4444-4444-4444-444444444444")
+    (property "Reference" "R12"
+      (at 25.4 22.86 0)
+    )
+    (property "Value" "10k"
+      (at 25.4 27.94 0)
+    )
+    (property "Footprint" "Resistor_SMD:R_0805_2012Metric"
+      (at 25.4 30.48 0)
+    )
+    (pin "1"
+      (uuid "55555555-5555-5555-5555-555555555555")
+    )
+    (instances
+      (project "demo"
+        (path "/"
+          (reference "R12")
+          (unit 1)
+        )
+      )
+    )
+  )
+)

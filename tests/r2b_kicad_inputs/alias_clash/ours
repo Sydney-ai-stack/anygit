@@ -1,0 +1,56 @@
+(kicad_sch
+  (version 20231120)
+  (generator "eeschema")
+  (uuid "00000000-0000-0000-0000-000000000001")
+  (paper "A4")
+  (lib_symbols
+    (symbol "Device:R"
+      (property "Reference" "R")
+      (property "Value" "R")
+    )
+  )
+  (bus_alias "CTRL"
+    (members
+      "CLK"
+      "VDD"
+      "GND"
+    )
+  )
+  (bus_alias "DATA"
+    (members
+      "D0"
+      "VDD"
+      "GND"
+    )
+  )
+  (symbol
+    (lib_id "Device:R")
+    (at 25.4 25.4 0)
+    (unit 1)
+    (exclude_from_sim no)
+    (in_bom yes)
+    (on_board yes)
+    (dnp no)
+    (uuid "44444444-4444-4444-4444-444444444444")
+    (property "Reference" "R12"
+      (at 25.4 22.86 0)
+    )
+    (property "Value" "1k"
+      (at 25.4 27.94 0)
+    )
+    (property "Footprint" "Resistor_SMD:R_0805_2012Metric"
+      (at 25.4 30.48 0)
+    )
+    (pin "1"
+      (uuid "55555555-5555-5555-5555-555555555555")
+    )
+    (instances
+      (project "demo"
+        (path "/"
+          (reference "R12")
+          (unit 1)
+        )
+      )
+    )
+  )
+)
