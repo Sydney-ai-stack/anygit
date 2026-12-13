@@ -175,14 +175,20 @@ def test_init_wires_detected_adapters_and_is_idempotent(
     assert _config(git_repo, "merge.anygit-kicad_sch.driver") == (
         "anygit merge-driver --format kicad_sch -- %O %A %B %P %L"
     )
-    assert _config(git_repo, "merge.anygit-kicad_sch.recursive") == "binary"
+    assert _config(git_repo, "merge.anygit-kicad_sch.recursive") == "anygit-virtual-kicad_sch"
+    assert _config(git_repo, "merge.anygit-virtual-kicad_sch.driver") == (
+        "anygit merge-driver --virtual-base --format kicad_sch -- %O %A %B %P %L"
+    )
     assert _config(git_repo, "diff.anygit-ltspice.textconv") == "anygit textconv --"
     assert _config(git_repo, "diff.anygit-ltspice.cachetextconv") == "true"
     assert _config(git_repo, "merge.anygit-ltspice.name") == "Anygit ltspice merge"
     assert _config(git_repo, "merge.anygit-ltspice.driver") == (
         "anygit merge-driver --format ltspice -- %O %A %B %P %L"
     )
-    assert _config(git_repo, "merge.anygit-ltspice.recursive") == "binary"
+    assert _config(git_repo, "merge.anygit-ltspice.recursive") == "anygit-virtual-ltspice"
+    assert _config(git_repo, "merge.anygit-virtual-ltspice.driver") == (
+        "anygit merge-driver --virtual-base --format ltspice -- %O %A %B %P %L"
+    )
 
     first_attributes = (git_repo / ".gitattributes").read_bytes()
     first_config = _anygit_config(git_repo)

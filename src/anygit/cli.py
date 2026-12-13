@@ -4,17 +4,26 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+from contextlib import redirect_stderr, suppress
 from copy import deepcopy
+from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from anygit.adapter import Adapter, Conflict, Document, DuplicateKeyError
 from anygit.diffing import format_changes, format_document, format_unmodeled
 from anygit.registry import by_id, discover, for_path
 from anygit.repo import init_repository
+
+if TYPE_CHECKING:
+    from anygit.adapter import MergeResult
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -100,10 +109,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Three-way merge driver for git (%%O %%A %%B %%P %%L)",
         description=(
             "Exit 0 for a verified merge, 1 for conflicts, or 129 on an I/O "
-            "or git merge-file error. Errors leave the current file unchanged."
+            "or git merge-file error. Errors leave the current file unchanged "
+            "unless --virtual-base is set, in which case the driver tries to "
+            "mark the base as unresolved. "
+            "When two merge bases conflict, both must yield identical verified "
+            "results. Nested unresolved bases require manual resolution."
         ),
     )
     merge_parser.add_argument("--format", required=True, help="Adapter id")
+    merge_parser.add_argument(
+        "--virtual-base", action="store_true", help="Merge two common ancestors for Git"
+    )
     merge_parser.add_argument("ancestor", help="Merge base (%%O)")
     merge_parser.add_argument("current", help="Ours (%%A); the merge is written here")
     merge_parser.add_argument("other", help="Theirs (%%B)")
@@ -111,8 +127,9 @@ def build_parser() -> argparse.ArgumentParser:
     merge_parser.add_argument(
         "marker_size",
         nargs="?",
-        default=None,
-        help="Conflict marker length git substitutes for %%L",
+        type=int,
+        default=7,
+        help="Git conflict marker width (%%L, default 7 for older registrations)",
     )
     merge_parser.set_defaults(handler=_cmd_merge)
 
@@ -145,39 +162,32 @@ def _cmd_init(args: argparse.Namespace) -> int:
 def _cmd_textconv(args: argparse.Namespace) -> int:
     path = Path(args.file)
     try:
+        data = path.read_bytes()
+    except OSError as exc:
+        _error(str(exc))
+        return 0
+
+    text = None
+    try:
         adapter = for_path(path)
         if adapter is None:
             raise ValueError(f"no adapter for {path.name}")
-        data = path.read_bytes()
         # A projection may reject or hide unresolved conflicts. Keep the
-        # competing source lines visible in git diff in either case.
-        if b"<<<<<<< ours" in data and b">>>>>>> theirs" in data:
-            text = data.decode("utf-8", errors="backslashreplace")
-        else:
+        # decoded source for both marked files and failed projections.
+        text = adapter.decode_text(data)
+        if not _has_markers(data if text is None else text.encode("utf-8")):
             text = format_document(adapter.parse(data), source=data)
     except DuplicateKeyError:
-        text = data.decode("utf-8", errors="backslashreplace")
-    except (OSError, ValueError, UnicodeError) as exc:
-        # Git aborts diff and log when textconv exits non-zero. Keep going
-        # and fall back to the file bytes.
+        pass
+    except (Exception, SystemExit) as exc:
+        # Git aborts diff and log when textconv exits non-zero.
         _error(str(exc))
-        _write_textconv_fallback(path)
-        return 0
+    if text is None:
+        text = data.decode("utf-8", errors="backslashreplace")
     sys.stdout.write(text)
     if text and not text.endswith("\n"):
         sys.stdout.write("\n")
     return 0
-
-
-def _write_textconv_fallback(path: Path) -> None:
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return
-    text = data.decode("utf-8", errors="backslashreplace")
-    sys.stdout.write(text)
-    if text and not text.endswith("\n"):
-        sys.stdout.write("\n")
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
@@ -204,6 +214,13 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     return 1 if text else 0
 
 
+# Git consumes the recursive driver's output even on exit 1. Returning either
+# tip would make a later revert look unchanged. Preserve both candidates in
+# a distinct blob, length-prefixed to support binary and UTF-16 files.
+_UNRESOLVED_BASE = b"\0anygit unresolved virtual merge base\0"
+_BASE_LENGTHS = struct.Struct(">QQ")
+
+
 def _cmd_merge(args: argparse.Namespace) -> int:
     """Return 0 for success, 1 for a conflict, 129 for driver failure."""
     current = Path(args.current)
@@ -219,72 +236,252 @@ def _cmd_merge(args: argparse.Namespace) -> int:
         base = Path(args.ancestor).read_bytes()
         ours = current.read_bytes()
         theirs = Path(args.other).read_bytes()
-        data, status = _merge_bytes(adapter, args.pathname, base, ours, theirs)
+        merge = _merge_virtual_base if args.virtual_base else _merge_bytes
+        data, status = merge(
+            adapter, args.pathname, base, ours, theirs, marker_size=args.marker_size
+        )
         if data != ours:
             _atomic_write(current, data)
         return status
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        # Older Git may use the recursive driver's output even on a fatal error.
+        if args.virtual_base:
+            with suppress(OSError, ValueError):
+                _atomic_write(current, _UNRESOLVED_BASE)
         # Git versions that distinguish fatal errors require a status >128.
         detail = f"{type(exc).__name__}: {exc}"
         _merge_message(f"anygit: {args.pathname}: merge failed: {detail}")
         return 129
 
 
-def _merge_bytes(
-    adapter: Adapter | None, pathname: str, base: bytes, ours: bytes, theirs: bytes
+def _merge_virtual_base(
+    adapter: Adapter | None,
+    pathname: str,
+    base: bytes,
+    ours: bytes,
+    theirs: bytes,
+    *,
+    marker_size: int,
 ) -> tuple[bytes, int]:
-    expected: Document | None = None
-    conflict_adapter = None
-    if adapter is not None:
-        try:
-            # Git supplies an empty ancestor when both branches add the file.
-            base_doc = (
-                _parse_input(adapter, "base", base) if base else Document(adapter.id)
-            )
-            our_doc = _parse_input(adapter, "ours", ours)
-            their_doc = _parse_input(adapter, "theirs", theirs)
-            result = adapter.merge(base_doc, our_doc, their_doc)
-            if result.conflicts:
-                conflict_adapter = adapter
-                _write_conflicts(pathname, result.conflicts)
-            else:
-                expected = result.document
-                # Even a binary file can be taken verbatim on a one-sided edit.
-                if (ours == theirs or theirs == base) and (
-                    our_doc.components == expected.components
-                ):
-                    return ours, 0
-                if ours == base and their_doc.components == expected.components:
-                    return theirs, 0
-                rendered = _render_merge(
-                    adapter, pathname, base, ours, theirs, expected
-                )
-                if rendered is not None:
-                    return rendered, 0
-        except (Exception, SystemExit) as exc:
-            # A broken plugin must neither abort Git nor signal success via sys.exit(0).
-            detail = f"{type(exc).__name__}: {exc}"
-            _merge_message(f"anygit: {pathname}: {detail}, trying text merge")
+    if any(data.startswith(_UNRESOLVED_BASE) for data in (base, ours, theirs)):
+        # Never discard an earlier dispute or recursively nest candidates.
+        return _UNRESOLVED_BASE, 1
+    # A dispute between ancestors need not be a conflict between the tips.
+    # Only the final merge should report conflicts. Fatal errors still escape.
+    with redirect_stderr(StringIO()):
+        data, status = _merge_bytes(
+            adapter, pathname, base, ours, theirs, marker_size=marker_size
+        )
+    if status == 0:
+        return data, 0
+    lengths = _BASE_LENGTHS.pack(len(ours), len(theirs))
+    return b"".join((_UNRESOLVED_BASE, lengths, ours, theirs)), 1
 
-    if any(b"\0" in data for data in (base, ours, theirs)):
-        _merge_message(f"anygit conflict: {pathname}: binary file, keeping ours")
-        return ours, 1
 
-    merged, conflicted = _text_merge(
-        base, ours, theirs, check_resolutions=conflict_adapter
+def _base_candidates(blob: bytes) -> tuple[bytes, bytes] | None:
+    """Reject truncated, nested or legacy sentinel-only virtual bases."""
+    start = len(_UNRESOLVED_BASE) + _BASE_LENGTHS.size
+    if len(blob) < start:
+        return None
+    left, right = _BASE_LENGTHS.unpack_from(blob, len(_UNRESOLVED_BASE))
+    if start + left + right != len(blob):
+        return None
+    candidates = blob[start : start + left], blob[start + left :]
+    if any(data.startswith(_UNRESOLVED_BASE) for data in candidates):
+        return None
+    return candidates
+
+
+def _has_markers(data: bytes) -> bool:
+    return bool(
+        re.search(rb"(?m)^<+ ours\r?$", data)
+        and re.search(rb"(?m)^>+ theirs\r?$", data)
     )
+
+
+def _merge_bytes(
+    adapter: Adapter | None,
+    pathname: str,
+    base: bytes,
+    ours: bytes,
+    theirs: bytes,
+    *,
+    marker_size: int = 7,
+) -> tuple[bytes, int]:
+    if marker_size < 1:
+        raise ValueError("marker size must be positive")
+    unresolved = base.startswith(_UNRESOLVED_BASE)
+    if unresolved:
+        # If the cross merges agreed on a resolution, independent later
+        # edits can be verified against either base. A single clean merge
+        # is insufficient: opposing reverts can give two different answers.
+        candidates = _base_candidates(base)
+        if candidates is not None:
+            first, second = candidates
+            with redirect_stderr(StringIO()):
+                result, status = _merge_bytes(
+                    adapter, pathname, first, ours, theirs, marker_size=marker_size
+                )
+                if status == 0 and (result, 0) == _merge_bytes(
+                    adapter, pathname, second, ours, theirs, marker_size=marker_size
+                ):
+                    return result, 0
+
+    # Keep the sentinel out of adapter decoding and out of user-visible hunks.
+    inputs = b"" if unresolved else base, ours, theirs
+    try:
+        text = _MergeText.decode(adapter, inputs, marker_size)
+    except (Exception, SystemExit) as exc:
+        _merge_message(f"anygit conflict: {pathname}: cannot decode input: {exc}")
+        if any(b"\0" in data for data in inputs):
+            return ours, 1
+        return _marked_conflict(None if unresolved else base, ours, theirs, marker_size), 1
+
+    # Also recognize markers left by older recursive driver configurations.
+    if unresolved or _has_markers(text.inputs[0]):
+        _merge_message(
+            f"anygit conflict: {pathname}: unresolved merge base, "
+            "cannot verify a common resolution"
+        )
+        return text.conflict(pathname, omit_base=True)
+
+    if adapter is None or any(_has_markers(side) for side in text.inputs[1:]):
+        return text.conflict(pathname)
+
+    try:
+        # Git supplies an empty ancestor when both branches add the file.
+        base_doc = _parse_input(adapter, "base", base) if base else Document(adapter.id)
+        our_doc = _parse_input(adapter, "ours", ours)
+        their_doc = _parse_input(adapter, "theirs", theirs)
+    except (Exception, SystemExit) as exc:
+        # Without a projection we cannot verify edits outside a Git hunk.
+        _merge_message(f"anygit conflict: {pathname}: {exc}")
+        return text.conflict(pathname)
+
+    try:
+        result = adapter.merge(base_doc, our_doc, their_doc)
+        if result.conflicts:
+            _write_conflicts(pathname, result.conflicts)
+        else:
+            # Even a binary file can be taken verbatim on a one-sided edit.
+            expected = result.document.components
+            if (ours == theirs or theirs == base) and our_doc.components == expected:
+                return ours, 0
+            if ours == base and their_doc.components == expected:
+                return theirs, 0
+
+        blocks = _merge_blocks(adapter, inputs, (base_doc, our_doc, their_doc))
+        checks = _MergeChecks(adapter, result, (our_doc, their_doc), blocks, text, inputs)
+        if not result.conflicts:
+            rendered = _render_merge(checks, pathname, base, ours, theirs)
+            if rendered is not None:
+                return rendered, 0
+    except _MergeFileError:
+        raise
+    except (Exception, SystemExit) as exc:
+        # A broken plugin must neither signal success via sys.exit(0) nor
+        # leave an unverified semantic choice outside a partial text hunk.
+        _merge_message(f"anygit conflict: {pathname}: {type(exc).__name__}: {exc}")
+        return text.conflict(pathname)
+
+    return _text_fallback(pathname, text, checks)
+
+
+def _text_fallback(
+    pathname: str, text: _MergeText, checks: _MergeChecks
+) -> tuple[bytes, int]:
+    if any(b"\0" in data for data in text.inputs):
+        _merge_message(f"anygit conflict: {pathname}: binary file, keeping ours")
+        return text.original, 1
+
+    merged, conflicted = _text_merge(*text.inputs, checks=checks)
+    try:
+        encoded = text.encode(merged, verify=not conflicted)
+    except (Exception, SystemExit) as exc:
+        _merge_message(f"anygit conflict: {pathname}: cannot encode merge: {exc}")
+        return text.conflict(pathname)
     if conflicted:
-        if expected is not None:
+        if not checks.result.conflicts:
             _merge_message(f"anygit conflict: {pathname}: overlapping text edits")
-        return merged, 1
-    if adapter is not None and expected is not None:
-        if _matches(adapter, merged, expected):
-            return merged, 0
+        return encoded, 1
+    if not checks.result.conflicts:
+        if checks.blocks_match(encoded) and _matches(
+            checks.adapter, encoded, checks.result.document
+        ):
+            return encoded, 0
         _merge_message(f"anygit conflict: {pathname}: text merge failed validation")
 
     # Disjoint lines can still conflict semantically or introduce duplicates.
-    # Show both complete inputs when Git found no hunk to mark.
-    return _marked_conflict(base, ours, theirs), 1
+    return text.conflict(pathname)
+
+
+@dataclass
+class _MergeText:
+    """Snapshots for Git, with an optional conversion back to our encoding."""
+
+    inputs: tuple[bytes, bytes, bytes]
+    adapter: Adapter | None
+    original: bytes
+    marker_size: int
+
+    @classmethod
+    def decode(
+        cls, adapter: Adapter | None, inputs: tuple[bytes, bytes, bytes], marker_size: int
+    ) -> _MergeText:
+        if adapter is None:
+            return cls(inputs, None, inputs[1], marker_size)
+        decoded = [adapter.decode_text(data) if data else None for data in inputs]
+        # Merge uniform LF and CRLF files as lines, leaving mixed endings
+        # alone. The codec restores our line endings on the way out.
+        if decoded[1] is not None and all(
+            s is None or "\r\n" not in s or "\n" not in s.replace("\r\n", "")
+            for s in decoded
+        ):
+            decoded = [
+                s.replace("\r\n", "\n") if s is not None else None for s in decoded
+            ]
+        base, ours, theirs = (
+            data if text is None else text.encode("utf-8")
+            for data, text in zip(inputs, decoded)
+        )
+        encoder = adapter if decoded[1] is not None else None
+        return cls((base, ours, theirs), encoder, inputs[1], marker_size)
+
+    def encode(self, data: bytes, *, verify: bool = True) -> bytes:
+        if self.adapter is None:
+            return data
+        text = data.decode("utf-8")
+        encoded = self.adapter.encode_text(text, like=self.original)
+        # Some byte sequences are valid in two encodings. A subsequent
+        # read must not reinterpret text (including unmodeled comments).
+        if verify:
+            decoded = self.adapter.decode_text(encoded)
+            if decoded is None or (
+                decoded.replace("\r\n", "\n") != text.replace("\r\n", "\n")
+            ):
+                raise ValueError("merged text did not round-trip")
+        return encoded
+
+    def verify_rendered(self, data: bytes) -> None:
+        """A fresh read must reproduce the renderer's bytes in our encoding."""
+        if self.adapter is None:
+            return
+        decoded = self.adapter.decode_text(data)
+        if decoded is None or self.adapter.encode_text(decoded, like=self.original) != data:
+            raise ValueError("rendered text did not round-trip in the original encoding")
+
+    def conflict(self, pathname: str, *, omit_base: bool = False) -> tuple[bytes, int]:
+        base, ours, theirs = self.inputs
+        if any(b"\0" in data for data in self.inputs):
+            return self.original, 1
+        marked = _marked_conflict(None if omit_base else base, ours, theirs, self.marker_size)
+        try:
+            return self.encode(marked, verify=False), 1
+        except (Exception, SystemExit) as exc:
+            # Ours may be a restricted charset. Keep both complete sides
+            # visible in UTF-8 instead of discarding unrepresentable text.
+            _merge_message(f"anygit conflict: {pathname}: using UTF-8 markers: {exc}")
+            return marked, 1
 
 
 def _parse_input(adapter: Adapter, name: str, data: bytes) -> Document:
@@ -294,14 +491,155 @@ def _parse_input(adapter: Adapter, name: str, data: bytes) -> Document:
         raise ValueError(f"cannot parse {name}: {exc}") from exc
 
 
-def _render_merge(
+_Blocks = dict[str, bytes]
+
+
+def _identity_blocks(adapter: Adapter, data: bytes) -> _Blocks | None:
+    """Compare decoded blocks without encoding discarded content like ours."""
+    blocks = adapter.identity_blocks(data)
+    if not blocks:
+        return blocks
+    if not all(isinstance(block, bytes) for block in blocks.values()):
+        raise ValueError("invalid identity block")
+    decoded = adapter.decode_text(data)
+    if decoded is None:
+        return blocks
+    # Decode the whole source, since individual spans may lack the BOM or
+    # other evidence of the encoding. Only trust an equivalent UTF-8 view.
+    if "\n" not in decoded.replace("\r\n", ""):
+        decoded = decoded.replace("\r\n", "\n")
+    normalized = decoded.encode("utf-8")
+    if normalized == data:
+        return blocks
+    if (
+        adapter.decode_text(normalized) != decoded
+        or adapter.parse(normalized).components != adapter.parse(data).components
+    ):
+        raise ValueError("transcoding changed component data")
+    converted = adapter.identity_blocks(normalized)
+    if converted is None or converted.keys() != blocks.keys():
+        raise ValueError("transcoding changed component identities")
+    return converted
+
+
+def _merge_blocks(
     adapter: Adapter,
-    pathname: str,
-    base: bytes,
-    ours: bytes,
-    theirs: bytes,
-    expected: Document,
+    inputs: tuple[bytes, bytes, bytes],
+    documents: tuple[Document, Document, Document],
+) -> tuple[_Blocks, _Blocks] | None:
+    """Build both valid resolutions. They coincide for a clean block merge."""
+    sources = [
+        _identity_blocks(adapter, data) if data or index != 0 else None
+        for index, data in enumerate(inputs)
+    ]
+    if all(blocks is None for blocks in sources):
+        return None
+    if not inputs[0]:
+        sources[0] = {}  # Both sides added the file.
+    for blocks, doc in zip(sources, documents):
+        if blocks is None or blocks.keys() != doc.components.keys():
+            raise ValueError("identity blocks do not match parsed components")
+
+    old, left, right = sources
+    assert old is not None and left is not None and right is not None
+    resolutions: tuple[_Blocks, _Blocks] = ({}, {})
+    for key in old.keys() | left.keys() | right.keys():
+        before, a, b = old.get(key), left.get(key), right.get(key)
+        if a == b or b == before:
+            merged = a
+        elif a == before:
+            merged = b
+        else:
+            # Divergent additions and delete/modify have no three blocks
+            # to merge. A resolution must retain that side's exact choice.
+            merged = None
+            if before is not None and a is not None and b is not None:
+                merged = _merge_lines(before, a, b)
+            if merged is None:
+                if a is not None:
+                    resolutions[0][key] = a
+                if b is not None:
+                    resolutions[1][key] = b
+                continue
+        if merged is not None:
+            resolutions[0][key] = resolutions[1][key] = merged
+    return resolutions
+
+
+def _merge_lines(base: bytes, ours: bytes, theirs: bytes) -> bytes | None:
+    if any(b"\0" in data for data in (base, ours, theirs)):
+        return None
+    # Git groups adjacent changed lines into one hunk. A renderer can merge
+    # adjacent fields (e.g. value and tolerance) if each line is unambiguous.
+    old, left, right = (data.split(b"\n") for data in (base, ours, theirs))
+    if len(old) == len(left) == len(right):
+        lines = []
+        for before, a, b in zip(old, left, right):
+            if a == b or b == before:
+                lines.append(a)
+            elif a == before:
+                lines.append(b)
+            else:
+                break
+        else:
+            return b"\n".join(lines)
+    try:
+        merged, conflict = _text_merge(base, ours, theirs)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise _MergeFileError(str(exc)) from exc
+    return None if conflict else merged
+
+
+@dataclass
+class _MergeChecks:
+    adapter: Adapter
+    result: MergeResult
+    sides: tuple[Document, Document]
+    blocks: tuple[_Blocks, _Blocks] | None
+    text: _MergeText
+    inputs: tuple[bytes, bytes, bytes]
+
+    def blocks_match(self, data: bytes, side: int | None = None) -> bool:
+        try:
+            if not self.adapter.validate_merge(*self.inputs, data, side):
+                return False
+            if self.blocks is None:
+                return True
+            actual = _identity_blocks(self.adapter, data)
+            if side is None:
+                return self.blocks[0] == actual == self.blocks[1]
+            return self.blocks[side] == actual
+        except (Exception, SystemExit):
+            return False
+
+    def covers_conflicts(self, data: bytes, side: int) -> bool:
+        """Choosing each hunk's side must resolve every dispute that way."""
+        fields = self.sides[side].components
+        encoded = self.text.encode(data)
+        expected = self.result.document.components.copy()
+        for conflict in self.result.conflicts:
+            key = conflict.key
+            values = tuple(
+                doc.components.get(key, {}).get(conflict.field) for doc in self.sides
+            )
+            if values != (conflict.ours, conflict.theirs) or values[0] == values[1]:
+                # An adapter-specific conflict without a verifiable field choice.
+                return False
+            if key in fields:
+                expected[key] = fields[key]
+            else:
+                expected.pop(key, None)
+        return (
+            self.adapter.parse(encoded).components == expected
+            and self.blocks_match(encoded, side)
+        )
+
+
+def _render_merge(
+    checks: _MergeChecks, pathname: str, base: bytes, ours: bytes, theirs: bytes
 ) -> bytes | None:
+    adapter = checks.adapter
+    expected = checks.result.document
     if not adapter.writes_merges:
         return None
     if adapter.unmodeled_changes(base, ours) or adapter.unmodeled_changes(base, theirs):
@@ -313,6 +651,9 @@ def _render_merge(
     except (ValueError, NotImplementedError) as exc:
         _merge_message(f"anygit: {pathname}: render failed: {exc}, trying text merge")
         return None
+    checks.text.verify_rendered(rendered)
+    if not checks.blocks_match(rendered):
+        raise ValueError("rendered component blocks conflict with the source edits")
     if _matches(adapter, rendered, expected):
         return rendered
     _merge_message(
@@ -329,28 +670,35 @@ def _matches(adapter: Adapter, data: bytes, expected: Document) -> bool:
         return False
 
 
+class _MergeFileError(ValueError):
+    """An operational Git error during block validation must abort the merge."""
+
+
 def _text_merge(
-    base: bytes, ours: bytes, theirs: bytes, *, check_resolutions: Adapter | None = None
+    base: bytes, ours: bytes, theirs: bytes, *, checks: _MergeChecks | None = None
 ) -> tuple[bytes, bool]:
     """Run Git on byte snapshots, never on the driver's live files."""
     with tempfile.TemporaryDirectory(prefix="anygit-") as directory:
         for name, data in (("base", base), ("ours", ours), ("theirs", theirs)):
             (Path(directory) / name).write_bytes(data)
-        merged, conflicted = _merge_file(directory)
-        if conflicted and check_resolutions is not None:
-            # An unrelated text hunk can leave two additions of the same
-            # component outside the markers in one or both resolutions.
-            for option in ("--ours", "--theirs"):
-                resolved, _ = _merge_file(directory, option)
+        marker_size = checks.text.marker_size if checks else 7
+        merged, conflicted = _merge_file(directory, marker_size)
+        if conflicted and checks is not None:
+            for side, option in enumerate(("--ours", "--theirs")):
+                resolved, _ = _merge_file(directory, marker_size, option)
                 try:
-                    check_resolutions.parse(resolved)
+                    if checks.covers_conflicts(resolved, side):
+                        continue
                 except (Exception, SystemExit):
-                    return _marked_conflict(base, ours, theirs), True
+                    pass
+                return _marked_conflict(base, ours, theirs, marker_size), True
         return merged, conflicted
 
 
-def _merge_file(directory: str, resolution: str | None = None) -> tuple[bytes, bool]:
-    command = ["git", "merge-file", "-p", "--diff3"]
+def _merge_file(
+    directory: str, marker_size: int, resolution: str | None = None
+) -> tuple[bytes, bool]:
+    command = ["git", "merge-file", "-p", "--diff3", f"--marker-size={marker_size}"]
     if resolution is not None:
         command.append(resolution)
     result = subprocess.run(
@@ -365,22 +713,34 @@ def _merge_file(directory: str, resolution: str | None = None) -> tuple[bytes, b
     if (
         resolution is None
         and 1 <= result.returncode <= 127
-        and b"<<<<<<< ours" in result.stdout
+        and b"<" * marker_size + b" ours" in result.stdout
     ):
         return result.stdout, True
     detail = result.stderr.decode("utf-8", errors="replace").strip()
     raise ValueError(f"git merge-file failed ({result.returncode}): {detail}")
 
 
-def _marked_conflict(base: bytes, ours: bytes, theirs: bytes) -> bytes:
+def _marked_conflict(
+    base: bytes | None, ours: bytes, theirs: bytes, marker_size: int
+) -> bytes:
+    # Installed commands without %L can receive a previously marked tip
+    # in a rename/add collision. Give the outer hunk a distinct width.
+    used = {
+        len(marker)
+        for data in (ours, theirs)
+        for marker in re.findall(rb"(?m)^(<+) ours\r?$", data)
+    }
+    while marker_size in used:
+        marker_size += 2
+
     def lines(data: bytes) -> bytes:
         return data + b"\n" if data and not data.endswith(b"\n") else data
 
     return (
-        b"<<<<<<< ours\n" + lines(ours)
-        + b"||||||| base\n" + lines(base)
-        + b"=======\n" + lines(theirs)
-        + b">>>>>>> theirs\n"
+        b"<" * marker_size + b" ours\n" + lines(ours)
+        + (b"|" * marker_size + b" base\n" + lines(base) if base is not None else b"")
+        + b"=" * marker_size + b"\n" + lines(theirs)
+        + b">" * marker_size + b" theirs\n"
     )
 
 

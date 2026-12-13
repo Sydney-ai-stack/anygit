@@ -1,7 +1,7 @@
 """Adapter interface and the shared field-level diff and merge.
 
-Identity is the engineer's reference designator (the component key), not a
-tool UUID. Three tiers share this module:
+Adapters choose stable component keys, such as a UUID or a reference
+designator. Three tiers share this module:
 
 * Tier a, declarative: a TOML spec loaded by ``anygit.declarative``. Existing
   files support semantic diff and use the driver's text merge fallback.
@@ -48,7 +48,7 @@ class DuplicateKeyError(ValueError):
 @dataclass
 class Document:
     format_id: str
-    # key -> field -> value. key is the engineer's name (reference designator).
+    # Component identity -> field -> value.
     components: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def add(self, key: str, fields: dict[str, str]) -> None:
@@ -83,6 +83,42 @@ class Adapter:
 
     def render(self, document: Document, original: bytes | None = None) -> bytes:
         raise NotImplementedError
+
+    def identity_blocks(self, data: bytes) -> dict[str, bytes] | None:
+        """Return each component's complete, exact source bytes, or opt out.
+
+        Keys must match parse(data).components. Include unmodeled lines and
+        sub-blocks, and raise ValueError for invalid or duplicate identities.
+        The driver checks rendered and text-merged blocks independently.
+        """
+        return None
+
+    def validate_merge(
+        self, base: bytes, ours: bytes, theirs: bytes, merged: bytes, side: int | None
+    ) -> bool:
+        """Check source edits the projection and identity blocks cannot verify.
+
+        All arguments are in their original file encodings. For a clean
+        result side is None. For a conflict, merged is the result of choosing
+        ours (0) or theirs (1) at each hunk, with other edits preserved.
+        """
+        return True
+
+    def decode_text(self, data: bytes) -> str | None:
+        """Decode a file in its own encoding, removing any encoding BOM.
+
+        Return None to leave Git's byte-oriented text/binary handling in
+        place. Override together with encode_text for other encodings.
+        """
+        return None
+
+    def encode_text(self, text: str, like: bytes) -> bytes:
+        """Encode merged text or markers using the conventions of 'like'.
+
+        The driver passes the original ours file. Preserve its encoding,
+        BOM and line endings, raising ValueError for unrepresentable text.
+        """
+        return text.encode("utf-8")
 
     def unmodeled_changes(self, base_bytes: bytes, side_bytes: bytes) -> bool:
         """Can changes from the base escape a field-level merge?

@@ -361,31 +361,46 @@ def test_version_41_and_bomless_utf16be_are_sheets(
     assert not _wired(git_repo, "longer.asc")
 
 
-def test_recursive_binary_migration_is_gated_on_the_driver_name(
-    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("detected", [True, False])
+def test_init_migrates_old_recursive_drivers_once(
+    git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    detected: bool,
 ) -> None:
-    from anygit import repo as repo_module
+    monkeypatch.setattr("anygit.registry.discover", lambda: [_Spice(), _Sheet()])
+    if detected:
+        _sheet(git_repo / "amp.asc")
+        (git_repo / "board.kicad_sch").write_bytes(b"R12 value=10k\n")
+    legacy = {"ltspice": "binary", "stale": "anygit-stale"}
+    kept = {
+        "merge.anygit-kicad_sch.recursive": "text",
+        "merge.anygit-kept.recursive": "anygit-ltspice",
+        "merge.anygit-user-defined.recursive": "binary",
+        "merge.anygitcustom.recursive": "binary",
+        "merge.custom.recursive": "binary",
+    }
+    for ident, old in legacy.items():
+        key = f"merge.anygit-{ident}.recursive"
+        assert _git_bytes(git_repo, "config", "--local", key, old).returncode == 0
+    for key, value in kept.items():
+        assert _git_bytes(git_repo, "config", "--local", key, value).returncode == 0
 
-    assert repo_module.RECURSIVE_DRIVER == "binary"
-    _sheet(git_repo / "amp.asc")
-    monkeypatch.setattr("anygit.registry.discover", lambda: [_Spice()])
-    for key, value in (
-        ("merge.anygit-stale.recursive", "binary"),
-        ("merge.anygit-kept.recursive", "text"),
-        ("merge.custom.recursive", "binary"),
-    ):
-        _git_bytes(git_repo, "config", "--local", key, value)
     assert init_repository(git_repo) == 0
-    assert _config(git_repo, "merge.anygit-stale.recursive") == "binary"
-    assert _config(git_repo, "merge.anygit-ltspice.recursive") == "binary"
-    assert _config(git_repo, "merge.custom.recursive") == "binary"
+    notices = capsys.readouterr().err.splitlines()
+    for ident, old in legacy.items():
+        key = f"merge.anygit-{ident}.recursive"
+        target = f"anygit-virtual-{ident}"
+        assert _config(git_repo, key) == target
+        assert _config(git_repo, f"merge.{target}.driver") == (
+            f"anygit merge-driver --virtual-base --format {ident} -- %O %A %B %P %L"
+        )
+        assert any(f"migrated {key} from {old} to {target}" in line for line in notices)
 
-    monkeypatch.setattr(repo_module, "RECURSIVE_DRIVER", "pending-recursive")
     assert init_repository(git_repo) == 0
-    assert _config(git_repo, "merge.anygit-stale.recursive") == "pending-recursive"
-    assert _config(git_repo, "merge.anygit-ltspice.recursive") == "pending-recursive"
-    assert _config(git_repo, "merge.anygit-kept.recursive") == "text"
-    assert _config(git_repo, "merge.custom.recursive") == "binary"
+    assert capsys.readouterr().err == ""
+    for key, value in kept.items():
+        assert _config(git_repo, key) == value
 
 
 def test_merge_driver_registration_passes_marker_size(
@@ -397,11 +412,11 @@ def test_merge_driver_registration_passes_marker_size(
     (git_repo / "board.kicad_sch").write_text("R12 value=10k\n", encoding="utf-8")
     assert init_repository(git_repo) == 0
     command = _config(git_repo, "merge.anygit-kicad_sch.driver")
-    assert command.endswith("%O %A %B %P %L")
-    parsed = build_parser().parse_args(
-        ["merge-driver", "--format", "kicad_sch", "--", "o", "a", "b", "demo.kicad_sch", "14"]
-    )
-    assert parsed.marker_size == "14"
+    assert command == "anygit merge-driver --format kicad_sch -- %O %A %B %P %L"
+    args = ["merge-driver", "--format", "kicad_sch", "--", "o", "a", "b", "demo.kicad_sch"]
+    parser = build_parser()
+    assert parser.parse_args([*args, "14"]).marker_size == 14
+    assert parser.parse_args(args).marker_size == 7
     base = tmp_path / "base"
     ours = tmp_path / "ours"
     theirs = tmp_path / "theirs"

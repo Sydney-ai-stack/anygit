@@ -23,11 +23,8 @@ class GitError(RuntimeError):
     """Git is missing or a git command failed."""
 
 
-# Virtual-ancestor driver installed as merge.anygit-<id>.recursive.
-# Stays the built-in "binary" driver until the owner names the dedicated
-# recursive anygit driver. init rewrites an existing
-# merge.anygit*.recursive=binary value only when this is not "binary".
-RECURSIVE_DRIVER = "binary"
+# Each virtual ancestor must be merged with the same adapter as the file.
+RECURSIVE_DRIVER = "anygit-virtual-{ident}"
 
 
 @dataclass(frozen=True)
@@ -42,7 +39,7 @@ def init_repository(path: Path) -> int:
     Creates the git repository when ``path`` is not already inside one.
     Idempotent: a second run does not duplicate attribute lines. When no
     format adapter matches, ``.gitattributes`` is left absent (or untouched
-    if it already exists) and no anygit drivers are configured.
+    if it already exists). Existing recursive drivers can still be upgraded.
     """
     if not path.exists():
         _error(f"path does not exist: {path}")
@@ -58,9 +55,6 @@ def init_repository(path: Path) -> int:
             wired = detect(path)
         finally:
             registry.pop_lookup_root(token)
-        if not wired:
-            _migrate_recursive_drivers(path)
-            return 0
         drivers: dict[str, str] = {}
         for item in wired:
             if not valid_adapter_id(item.adapter.id):
@@ -71,7 +65,7 @@ def init_repository(path: Path) -> int:
         update_gitattributes(path, drivers)
         for item in wired:
             configure_adapter(path, item.adapter)
-        _migrate_recursive_drivers(path)
+        _migrate_recursive_drivers(path, wired)
     except (GitError, OSError) as exc:
         _error(str(exc))
         return 2
@@ -242,12 +236,9 @@ def configure_adapter(root: Path, adapter: Adapter) -> None:
 
     The adapter id is interpolated into a command git later runs through a
     shell, so anything that is not a shell-safe identifier is refused.
-    ``--`` is placed before the filenames git appends. ``%L`` is the conflict
-    marker length git substitutes; registration passes it through and does
-    not choose the marker text. ``recursive`` is :data:`RECURSIVE_DRIVER`.
-    textconv is read-only. Phase 1 does not install a clean or smudge
-    filter, so committed bytes stay exactly as the engineering tool wrote
-    them.
+    ``--`` protects the filenames Git appends and ``%L`` supplies the marker
+    width. Recursive drivers are configured separately so init can also
+    migrate adapters without matching files. Textconv is read-only.
     """
     ident = adapter.id
     if not valid_adapter_id(ident):
@@ -265,42 +256,43 @@ def configure_adapter(root: Path, adapter: Adapter) -> None:
             f"anygit merge-driver --format {ident} -- %O %A %B %P %L",
         ],
     )
-    git(root, ["config", "--local", f"merge.{driver}.recursive", RECURSIVE_DRIVER])
 
 
-def _migrate_recursive_drivers(root: Path) -> None:
-    """Point stale anygit recursive entries at :data:`RECURSIVE_DRIVER`.
-
-    No-op while that name is ``binary``, so current virtual-ancestor
-    behavior stays put until the owner sets the dedicated driver name.
-    Only ``merge.anygit*.recursive`` values that are exactly ``binary``
-    are rewritten. Other drivers and other values are left alone.
-    """
-    target = RECURSIVE_DRIVER
-    if target == "binary":
-        return
-    listed = _git_config_regexp(root, r"^merge\.anygit.*\.recursive$")
-    for key, value in listed:
-        if not _is_anygit_recursive_key(key) or value != "binary":
+def _migrate_recursive_drivers(root: Path, wired: list[WiredAdapter]) -> None:
+    """Install virtual-base drivers and upgrade only Anygit's old defaults."""
+    existing = _recursive_drivers(root)
+    detected = {item.adapter.id for item in wired}
+    for ident in sorted(detected | existing.keys()):
+        driver = f"anygit-{ident}"
+        key = f"merge.{driver}.recursive"
+        target = RECURSIVE_DRIVER.format(ident=ident)
+        previous = existing.get(ident)
+        # Older versions selected the normal driver itself, then "binary".
+        # Respect a user's explicit choice even for a detected adapter.
+        if previous not in (None, driver, "binary", target):
             continue
-        git(root, ["config", "--local", key, target])
+        if previous == target and ident not in detected:
+            continue
+        git(
+            root,
+            [
+                "config",
+                "--local",
+                f"merge.{target}.driver",
+                f"anygit merge-driver --virtual-base --format {ident} -- %O %A %B %P %L",
+            ],
+        )
+        if previous != target:
+            git(root, ["config", "--local", key, target])
+            if previous is not None:
+                _warn(f"migrated {key} from {previous} to {target}")
 
 
-def _is_anygit_recursive_key(key: str) -> bool:
-    section, _, name = key.partition(".")
-    middle, dot, variable = name.rpartition(".")
-    return (
-        section == "merge"
-        and dot == "."
-        and middle.startswith("anygit")
-        and variable == "recursive"
-    )
-
-
-def _git_config_regexp(root: Path, pattern: str) -> list[tuple[str, str]]:
+def _recursive_drivers(root: Path) -> dict[str, str]:
+    pattern = r"^merge\.anygit-.*\.recursive$"
     try:
         result = subprocess.run(
-            ["git", "config", "--local", "--get-regexp", pattern],
+            ["git", "config", "--local", "--null", "--get-regexp", pattern],
             cwd=root,
             check=False,
             capture_output=True,
@@ -309,18 +301,21 @@ def _git_config_regexp(root: Path, pattern: str) -> list[tuple[str, str]]:
     except FileNotFoundError as exc:
         raise GitError("git is not installed") from exc
     if result.returncode == 1:
-        return []
+        return {}
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
         message = "git config --get-regexp failed"
         if detail:
             message = f"{message}: {detail}"
         raise GitError(message)
-    rows: list[tuple[str, str]] = []
-    for line in result.stdout.splitlines():
-        key, separator, value = line.partition(" ")
-        if separator and _is_anygit_recursive_key(key):
-            rows.append((key, value))
+    rows: dict[str, str] = {}
+    for entry in result.stdout.split("\0"):
+        key, _, value = entry.partition("\n")
+        ident = key.removeprefix("merge.anygit-").removesuffix(".recursive")
+        # Stale entries come from git config, not from the adapter registry.
+        # Validate them before interpolating the id into a shell command.
+        if valid_adapter_id(ident):
+            rows[ident] = value
     return rows
 
 
