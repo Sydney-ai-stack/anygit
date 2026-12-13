@@ -23,6 +23,8 @@ cd your-repo
 anygit init
 ```
 
+After upgrading, rerun `anygit init` to replace an old `recursive=binary` setting.
+
 Then use Git as you already do:
 
 ```bash
@@ -105,6 +107,8 @@ pip install anygit
 cd your-repo
 anygit init
 ```
+
+升级之后，请再运行一次 `anygit init`，以替换旧的 `recursive=binary` 设置。
 
 然后照常使用 Git：
 

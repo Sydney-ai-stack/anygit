@@ -39,6 +39,8 @@ pip install anygit
 anygit init
 ```
 
+After upgrading, rerun `anygit init` to replace an old `recursive=binary` setting.
+
 `anygit init [PATH]` scans `PATH` (default `.`) for known extensions, skips `.git`, and is idempotent. It writes or updates `.gitattributes` and local Git config. If `PATH` is not a Git repository, it runs `git init` there first.
 
 The runtime dependency set is the Python standard library. Python is 3.11 or newer. The distribution is package `anygit` version `0.1.0` under `src/anygit`, with console script `anygit = anygit.cli:main`. Tests use pytest.
