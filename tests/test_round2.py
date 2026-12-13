@@ -403,6 +403,18 @@ def test_init_migrates_old_recursive_drivers_once(
         assert _config(git_repo, key) == value
 
 
+def test_init_restores_missing_virtual_driver_without_matching_files(git_repo: Path) -> None:
+    key = "merge.anygit-parts_xml.recursive"
+    target = "anygit-virtual-parts_xml"
+    assert _git_bytes(git_repo, "config", "--local", key, target).returncode == 0
+
+    assert init_repository(git_repo) == 0
+    assert _config(git_repo, key) == target
+    assert _config(git_repo, f"merge.{target}.driver") == (
+        "anygit merge-driver --virtual-base --format parts_xml -- %O %A %B %P %L"
+    )
+
+
 def test_merge_driver_registration_passes_marker_size(
     git_repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
