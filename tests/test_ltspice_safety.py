@@ -8,6 +8,7 @@ import pytest
 
 from anygit.adapter import Document, MergeResult
 from anygit.adapters.ltspice import ADAPTER
+from anygit.cli import _merge_bytes
 
 EMPTY = b"Version 4\nSHEET 1 880 680\n"
 RESISTOR = (
@@ -214,17 +215,29 @@ def test_divergent_directives_conflict() -> None:
     ours = base.replace(b".op", b".tran 1m")
     theirs = base.replace(b".op", b".tran 5m")
     result = _merge(base, ours, theirs)
-    assert result.conflicts
-    assert result.conflicts[0].theirs == "TEXT 100 100 Left 2 !.tran 5m"
-    assert ADAPTER.render(result.document, ours) == ours
+    # Directives are outside the field model. Only the driver's text merge
+    # can resolve them, and neither edit may disappear on a direct render.
+    assert not result.conflicts
+    with pytest.raises(ValueError):
+        ADAPTER.render(result.document, ours)
+    data, status = _merge_bytes(ADAPTER, "demo.asc", base, ours, theirs)
+    assert status == 1
+    assert b"<<<<<<< ours\nTEXT 100 100 Left 2 !.tran 1m" in data
+    assert b"TEXT 100 100 Left 2 !.tran 5m\n>>>>>>> theirs" in data
 
 
-@pytest.mark.parametrize("ours", [OURS, EMPTY])
-def test_symbol_move_vs_edit_or_delete_conflicts(ours: bytes) -> None:
+def test_symbol_move_preserves_value_edit() -> None:
     moved = BASE.replace(b"48 R0", b"64 R180")
-    result = _merge(BASE, ours, moved)
+    result = _merge(BASE, OURS, moved)
+    assert not result.conflicts
+    assert ADAPTER.render(result.document, OURS) == moved.replace(b"1k", b"2k")
+
+
+def test_symbol_move_vs_delete_conflicts() -> None:
+    moved = BASE.replace(b"48 R0", b"64 R180")
+    result = _merge(BASE, EMPTY, moved)
     assert result.conflicts
-    assert ADAPTER.render(result.document, ours) == ours
+    assert ADAPTER.render(result.document, EMPTY) == EMPTY
 
 
 def test_delete_symbol_preserves_graphics() -> None:

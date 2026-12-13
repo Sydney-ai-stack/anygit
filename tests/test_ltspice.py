@@ -233,6 +233,13 @@ def test_merge_driver_rejects_truncated_symbol(tmp_path: Path) -> None:
     assert proc.returncode == 1, proc.stderr
     assert "cannot parse theirs" in proc.stderr
     assert "missing InstName" in proc.stderr
+    if output.startswith(b"<<<<<<< ours\n"):
+        # A driver without a valid projection can only verify the full inputs.
+        assert output == (
+            b"<<<<<<< ours\n" + ours + b"||||||| base\n" + base
+            + b"=======\n" + theirs + b">>>>>>> theirs\n"
+        )
+        return
     text = output.decode("utf-8")
     assert text.startswith("Version 4\n")
     assert "<<<<<<< ours\n" in text
@@ -278,13 +285,18 @@ def test_git_diff_shows_semantic_value_change(tmp_path: Path) -> None:
 
     init = _run(["anygit", "init", str(repo)], env=env)
     assert init.returncode == 0, init.stderr
-    attributes = (repo / ".gitattributes").read_text(encoding="utf-8")
-    assert "demo.asc diff=anygit-ltspice merge=anygit-ltspice\n" in attributes
+    attributes = git("check-attr", "diff", "merge", "--", "demo.asc", "other.asc")
+    assert attributes.stdout.splitlines() == [
+        "demo.asc: diff: anygit-ltspice",
+        "demo.asc: merge: anygit-ltspice",
+        "other.asc: diff: unspecified",
+        "other.asc: merge: unspecified",
+    ]
     driver = git("config", "--local", "--get", "diff.anygit-ltspice.textconv")
     assert driver.stdout.strip() == "anygit textconv --"
     merge_driver = git("config", "--local", "--get", "merge.anygit-ltspice.driver")
     assert merge_driver.stdout.strip() == (
-        "anygit merge-driver --format ltspice -- %O %A %B %P"
+        "anygit merge-driver --format ltspice -- %O %A %B %P %L"
     )
 
     sheet.write_bytes(VALUE_4K7.read_bytes())
