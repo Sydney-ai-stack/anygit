@@ -9,6 +9,10 @@ samples, company data, or personal data.
 
 | Path | Source | License |
 | --- | --- | --- |
+| ltspice/base.asc | generated for Anygit tests | Apache-2.0 |
+| ltspice/r12_tolerance_5.asc | generated for Anygit tests | Apache-2.0 |
+| ltspice/r12_value_1k.asc | generated for Anygit tests | Apache-2.0 |
+| ltspice/r12_value_4k7.asc | generated for Anygit tests | Apache-2.0 |
 | kicad/base.kicad_sch | generated for Anygit tests | Apache-2.0 |
 | kicad/r12_footprint_0603.kicad_sch | generated for Anygit tests | Apache-2.0 |
 | kicad/r12_value_1k.kicad_sch | generated for Anygit tests | Apache-2.0 |

@@ -46,8 +46,8 @@ JSON ``null``. A failure is ``{"version": 1, "ok": false, "error": "<message>"}`
 
 The process must exit 0. ``version`` must be the integer 1 and ``ok`` must
 be a boolean. ``data_b64`` is standard base64. Missing required fields,
-a non-zero exit, a different version, or more than 8 MiB of output is an
-error. The whole exchange is limited to 30 seconds.
+a repeated JSON key, a non-zero exit, a different version, or more than
+8 MiB of output is an error. The whole exchange is limited to 30 seconds.
 
 Python packages can register without an executable. The entry-point group
 ``anygit.adapters`` loads an Adapter instance, an Adapter subclass, or a
@@ -311,11 +311,21 @@ def _terminate(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject a repeated key so a later empty value cannot hide an earlier one."""
+    values: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in values:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        values[key] = value
+    return values
+
+
 def _parse_response(out: bytes) -> dict[str, Any]:
     if not out:
         raise ValueError("adapter command returned no output")
     try:
-        response = json.loads(out.decode("utf-8"))
+        response = json.loads(out.decode("utf-8"), object_pairs_hook=_json_object)
     except UnicodeDecodeError as exc:
         raise ValueError("adapter returned non-UTF-8 output") from exc
     except json.JSONDecodeError as exc:

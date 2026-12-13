@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import subprocess
@@ -428,7 +429,8 @@ def test_diff_and_textconv_dash_paths(
     Path("-header.rows").write_bytes(_BASE)
     Path("--help.rows").write_bytes(_OURS)
     assert run(["textconv", "-header.rows"]) == 0
-    assert capsys.readouterr().out == _BASE.decode()
+    digest = hashlib.sha256(_BASE).hexdigest()
+    assert capsys.readouterr().out == f"{_BASE.decode()}unmodeled {digest}\n"
     assert run(["diff", "-header.rows", "--help.rows"]) == 1
     assert capsys.readouterr().out == "R1 value 1 -> 2\n"
 
