@@ -1,0 +1,7 @@
+# Tier-a spec. Load it with anygit.registry.load_spec.
+id = "parts"
+globs = ["*.parts.json"]
+container = "json"
+entity = "parts"
+identity = "ref"
+highlight = ["value", "footprint"]
